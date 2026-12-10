@@ -7,6 +7,7 @@
 
   const Calc = window.AssetCalculator;
   const STORAGE_KEY = "asset_allocation_calculator_v2";
+  const THEME_STORAGE_KEY = "theme-preference";
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   // ── Formatting helpers ────────────────────────────────────────
@@ -242,6 +243,8 @@
     importFileInput: document.getElementById("importFileInput"),
     loadSampleBtn: document.getElementById("loadSampleBtn"),
     resetBtn: document.getElementById("resetBtn"),
+    themeToggleBtn: document.getElementById("themeToggleBtn"),
+    themeToggleIcon: document.getElementById("themeToggleIcon"),
 
     totalKrwValue: document.getElementById("totalKrwValue"),
     totalUsdSub: document.getElementById("totalUsdSub"),
@@ -1524,7 +1527,7 @@
         cy,
         r: radius,
         fill: "none",
-        stroke: "#edf1f7",
+        stroke: "var(--track-bg)",
         "stroke-width": strokeWidth,
       })
     );
@@ -1559,7 +1562,7 @@
       x: cx,
       y: cy - 6,
       "text-anchor": "middle",
-      fill: "#64748b",
+      fill: "var(--text-secondary)",
       "font-size": "11",
       "font-weight": "600",
     });
@@ -1570,7 +1573,7 @@
       x: cx,
       y: cy + 14,
       "text-anchor": "middle",
-      fill: "#0f172a",
+      fill: "var(--text)",
       "font-size": "14",
       "font-weight": "800",
     });
@@ -2537,8 +2540,114 @@
     dom.copyPlanBtn.addEventListener("click", copyRebalancingPlan);
   }
 
+  // ── Theme Toggle (synced with fatigue.men main hub) ───────────
+  function createThemeIcon(isDark) {
+    const svg = svgEl("svg", {
+      viewBox: "0 0 24 24",
+      width: "16",
+      height: "16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.9",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    if (isDark) {
+      svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "4" }));
+      svg.appendChild(
+        svgEl("path", {
+          d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41",
+        })
+      );
+    } else {
+      svg.appendChild(
+        svgEl("path", {
+          d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
+        })
+      );
+    }
+    return svg;
+  }
+
+  function getSystemTheme() {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+
+  function getStoredTheme() {
+    try {
+      const value = window.localStorage.getItem(THEME_STORAGE_KEY);
+      return value === "light" || value === "dark" ? value : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getEffectiveTheme() {
+    return getStoredTheme() || getSystemTheme();
+  }
+
+  function updateThemeUi(theme) {
+    if (!dom.themeToggleBtn || !dom.themeToggleIcon) return;
+    const isDark = theme === "dark";
+    const label = isDark ? "라이트 모드로 전환" : "다크 모드로 전환";
+    dom.themeToggleBtn.setAttribute("aria-pressed", String(isDark));
+    dom.themeToggleBtn.setAttribute("aria-label", label);
+    dom.themeToggleBtn.title = label;
+    dom.themeToggleIcon.replaceChildren(createThemeIcon(isDark));
+  }
+
+  function applyTheme(theme) {
+    try {
+      if (theme === getSystemTheme()) {
+        window.localStorage.removeItem(THEME_STORAGE_KEY);
+        delete document.documentElement.dataset.theme;
+      } else {
+        window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+        document.documentElement.dataset.theme = theme;
+      }
+    } catch (_) {
+      document.documentElement.dataset.theme = theme;
+    }
+    updateThemeUi(theme);
+  }
+
+  function initThemeToggle() {
+    updateThemeUi(getEffectiveTheme());
+
+    if (dom.themeToggleBtn) {
+      dom.themeToggleBtn.addEventListener("click", function () {
+        const next = getEffectiveTheme() === "dark" ? "light" : "dark";
+        applyTheme(next);
+      });
+    }
+
+    if (window.matchMedia) {
+      const media = window.matchMedia("(prefers-color-scheme: dark)");
+      const onSystemChange = function (ev) {
+        const sysTheme = ev.matches ? "dark" : "light";
+        const stored = getStoredTheme();
+        if (!stored || stored === sysTheme) {
+          try {
+            window.localStorage.removeItem(THEME_STORAGE_KEY);
+          } catch (_) {
+            // ignore
+          }
+          delete document.documentElement.dataset.theme;
+          updateThemeUi(sysTheme);
+        }
+      };
+      if (typeof media.addEventListener === "function") {
+        media.addEventListener("change", onSystemChange);
+      }
+    }
+  }
+
   // ── Bootstrap ─────────────────────────────────────────────────
   function init() {
+    initThemeToggle();
     bindEvents();
     loadState();
     switchAddCategory("us");

@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>자산배분 계산기</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21.21 15.89A10 10 0 1 1 8 2.83"></path>
+              <path d="M22 12A10 10 0 0 0 12 2v10z"></path>
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title">자산배분 계산기</h1>
+            <p class="brand-sub">목표 비중 설정 · 실시간 시세 · 리밸런싱</p>
+          </div>
+        </div>
+
+        <div class="topbar-controls">
+          <!-- FX Rate Widget -->
+          <div class="fx-widget" title="실시간 환율을 불러오거나 직접 입력할 수 있습니다">
+            <span class="fx-label">USD/KRW</span>
+            <div class="fx-input-wrap">
+              <input
+                type="number"
+                id="fxRateInput"
+                class="fx-input"
+                min="1"
+                step="0.1"
+                value="1380"
+                aria-label="원달러 환율"
+              />
+              <span class="fx-unit">원</span>
+            </div>
+            <button type="button" id="refreshFxBtn" class="btn btn-subtle btn-sm" title="하나은행 최신 환율 조회">
+              환율 갱신
+            </button>
+            <span id="fxMeta" class="fx-meta">수동 입력</span>
+          </div>
+
+          <div class="topbar-actions">
+            <button type="button" id="refreshAllBtn" class="btn btn-primary btn-sm">
+              전체 시세 갱신
+            </button>
+            <button type="button" id="exportJsonBtn" class="btn btn-ghost btn-sm" title="포트폴리오 JSON 백업 저장">
+              내보내기
+            </button>
+            <button type="button" id="importJsonBtn" class="btn btn-ghost btn-sm" title="JSON 파일에서 불러오기">
+              불러오기
+            </button>
+            <input type="file" id="importFileInput" accept="application/json,.json" hidden />
+            <button type="button" id="loadSampleBtn" class="btn btn-ghost btn-sm" title="예시 포트폴리오 불러오기">
+              샘플
+            </button>
+            <button type="button" id="resetBtn" class="btn btn-ghost btn-sm btn-danger-text" title="모든 데이터 초기화">
+              초기화
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Container -->
+    <main class="main-container">
+      <!-- Workspace 2-Column Grid (Sidebar aligned to top) -->
+      <div class="workspace-grid">
+        <!-- Left Main Column: 3 KPI Cards + Portfolio Table & Quick Add -->
+        <div class="main-column">
+          <!-- KPI Summary Strip (3 cards) -->
+          <section class="summary-grid" aria-label="포트폴리오 요약">
+            <!-- Total Value -->
+            <div class="kpi-card">
+              <div class="kpi-header">
+                <span class="kpi-label">총 평가 자산</span>
+                <span id="totalUsdSub" class="kpi-pill muted">$0</span>
+              </div>
+              <div id="totalKrwValue" class="kpi-value">₩0</div>
+              <div id="projectedTotalSub" class="kpi-foot">리밸런싱 후 ₩0</div>
+            </div>
+
+            <!-- Additional Investment -->
+            <div class="kpi-card">
+              <div class="kpi-header">
+                <span class="kpi-label">추가 투자금</span>
+                <div class="mini-seg" role="group" aria-label="추가 투자금 통화">
+                  <button type="button" id="addCurrKrwBtn" class="mini-seg-btn active">KRW</button>
+                  <button type="button" id="addCurrUsdBtn" class="mini-seg-btn">USD</button>
+                </div>
+              </div>
+              <div class="add-cash-row">
+                <span id="addCashPrefix" class="cash-prefix">₩</span>
+                <input
+                  type="number"
+                  id="additionalAmountInput"
+                  class="add-cash-input"
+                  step="any"
+                  value="0"
+                  placeholder="0"
+                  aria-label="추가 투자금 입력"
+                />
+              </div>
+              <div class="quick-chips">
+                <button type="button" class="chip-btn" data-add-preset="1000000">+100만</button>
+                <button type="button" class="chip-btn" data-add-preset="5000000">+500만</button>
+                <button type="button" class="chip-btn" data-add-preset="10000000">+1,000만</button>
+                <button type="button" class="chip-btn" data-add-preset="0">초기화</button>
+              </div>
+            </div>
+
+            <!-- Rebalancing Mode & Scope -->
+            <div class="kpi-card">
+              <div class="kpi-header">
+                <span class="kpi-label">분배 방식</span>
+                <div class="mini-seg" role="group" aria-label="분배 기준">
+                  <button type="button" id="scopeAssetBtn" class="mini-seg-btn active">종목별</button>
+                  <button type="button" id="scopeCategoryBtn" class="mini-seg-btn">자산군별</button>
+                </div>
+              </div>
+              <div class="mode-toggle" role="group" aria-label="분배 모드 선택">
+                <button type="button" id="modeRebalanceBtn" class="mode-btn active">
+                  전체 리밸런싱
+                </button>
+                <button type="button" id="modeBuyOnlyBtn" class="mode-btn">
+                  매수 전용
+                </button>
+              </div>
+              <div id="modeDesc" class="kpi-foot">종목별 목표 비중에 맞춰 매수·매도</div>
+            </div>
+          </section>
+
+          <!-- Portfolio Table + Quick Add -->
+          <section class="panel portfolio-panel" aria-label="보유 자산 및 리밸런싱 테이블">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">보유 자산 &amp; 분배 결과</h2>
+                <p class="panel-desc">수량과 목표 비중을 수정하면 매수·매도 금액이 즉시 계산됩니다.</p>
+              </div>
+              <div class="panel-header-right">
+                <button type="button" id="toggleAllGroupsBtn" class="btn btn-subtle btn-xs" hidden>
+                  모두 접기
+                </button>
+                <span id="excludedCountPill" class="kpi-pill muted" hidden>제외 0건</span>
+                <div id="weightInlineBox" class="weight-inline-box">
+                  <span class="weight-inline-label">목표 비중 합계</span>
+                  <span id="weightSumValue" class="weight-inline-value">0.0%</span>
+                  <span id="weightStatusPill" class="kpi-pill ok">100% 완료</span>
+                  <button type="button" id="normalizeWeightsBtn" class="btn btn-subtle btn-xs" hidden>
+                    100%로 맞추기
+                  </button>
+                </div>
+                <div class="table-meta" id="assetCountLabel">총 0개 종목</div>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="asset-table">
+                <thead>
+                  <tr>
+                    <th class="col-asset">자산</th>
+                    <th class="col-price num">현재가</th>
+                    <th class="col-qty num">보유 수량 / 금액</th>
+                    <th class="col-value num">현재 평가액</th>
+                    <th class="col-cur-weight num">현재 비중</th>
+                    <th class="col-target num">목표 비중</th>
+                    <th class="col-toggle center">비중조절</th>
+                    <th class="col-action num">분배 결과</th>
+                    <th class="col-del" aria-label="삭제"></th>
+                  </tr>
+                </thead>
+              <tbody id="assetTableBody"></tbody>
+            </table>
+          </div>
+
+          <!-- Empty State -->
+          <div id="emptyState" class="empty-state" hidden>
+            <p class="empty-title">등록된 자산이 없습니다</p>
+            <p class="empty-desc">아래에서 미장·국장·채권·금·현금을 추가하거나 샘플 포트폴리오로 바로 체험해 보세요.</p>
+            <button type="button" id="emptySampleBtn" class="btn btn-primary btn-sm">
+              샘플 포트폴리오 불러오기
+            </button>
+          </div>
+
+          <!-- Quick Add Bar -->
+          <div class="quick-add-box" aria-label="자산 추가">
+            <div class="quick-add-header">
+              <span class="quick-add-title">+ 자산 추가</span>
+              <div class="cat-tabs" role="tablist" aria-label="자산군 선택">
+                <button type="button" class="cat-tab active" data-add-cat="us" role="tab" aria-selected="true">미장</button>
+                <button type="button" class="cat-tab" data-add-cat="kr" role="tab" aria-selected="false">국장</button>
+                <button type="button" class="cat-tab" data-add-cat="bond" role="tab" aria-selected="false">채권</button>
+                <button type="button" class="cat-tab" data-add-cat="gold" role="tab" aria-selected="false">금</button>
+                <button type="button" class="cat-tab" data-add-cat="cash" role="tab" aria-selected="false">현금·예금</button>
+              </div>
+            </div>
+
+            <!-- Search Panel for US / KR -->
+            <div id="addSearchPanel" class="add-form-area">
+              <div class="search-field-wrap">
+                <input
+                  type="text"
+                  id="stockSearchInput"
+                  class="search-input"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="종목명(한글·초성) 또는 티커 검색 · 예: 엔비디아, ㅇㅍ, VOO, 슈드"
+                  aria-label="종목 검색"
+                />
+                <span id="searchSpinner" class="search-spinner" hidden>검색 중...</span>
+                <div id="searchDropdown" class="search-dropdown" role="listbox" hidden></div>
+              </div>
+              <p id="searchHint" class="add-hint">미국 시총 상위 100대 기업과 인기 ETF는 한글·초성으로 바로 검색됩니다.</p>
+            </div>
+
+            <!-- Gold Panel (Spot vs ETF choice) -->
+            <div id="addGoldPanel" class="add-form-area" hidden>
+              <div class="gold-mode-row">
+                <button type="button" id="addGoldSpotBtn" class="gold-spot-card">
+                  <span class="gold-spot-badge">현물 (g)</span>
+                  <span class="gold-spot-title">KRX 금현물 바로 추가</span>
+                  <span class="gold-spot-sub">네이버 금융 1g 원화 시세 자동 연동</span>
+                </button>
+                <div class="gold-etf-wrap">
+                  <div class="gold-etf-label">또는 금 ETF 검색 (국내 · 미국)</div>
+                  <div class="search-field-wrap">
+                    <input
+                      type="text"
+                      id="goldSearchInput"
+                      class="search-input"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="금 ETF 선택 또는 검색 · 예: ACE KRX금현물, GLD, IAU"
+                      aria-label="금 ETF 검색"
+                    />
+                    <div id="goldSearchDropdown" class="search-dropdown" role="listbox" hidden></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Cash / Deposit Panel -->
+            <div id="addCashPanel" class="add-form-area" hidden>
+              <form id="addCashForm" class="cash-form">
+                <input
+                  type="text"
+                  id="cashNameInput"
+                  class="cash-input-name"
+                  maxlength="40"
+                  placeholder="예: CMA 원화 예금, 달러 예수금"
+                  aria-label="현금·예금 이름"
+                />
+                <div class="mini-seg" role="group" aria-label="현금 통화">
+                  <button type="button" id="cashCurrKrwBtn" class="mini-seg-btn active">KRW</button>
+                  <button type="button" id="cashCurrUsdBtn" class="mini-seg-btn">USD</button>
+                </div>
+                <input
+                  type="number"
+                  id="cashAmountInput"
+                  class="cash-input-amount"
+                  min="0"
+                  step="any"
+                  placeholder="보유 금액"
+                  aria-label="현금 보유 금액"
+                />
+                <button type="submit" class="btn btn-primary btn-sm">추가</button>
+              </form>
+            </div>
+          </div>
+          </section>
+        </div>
+
+        <!-- Right Sticky Sidebar: Charts + Action Checklist -->
+        <aside class="sidebar">
+          <!-- Allocation Comparison Card -->
+          <section class="panel side-panel" aria-label="자산군별 비중 비교">
+            <div class="panel-header compact">
+              <h2 class="panel-title">자산군 비중 비교</h2>
+              <span class="legend-inline">
+                <span class="dot current"></span>현재
+                <span class="dot target"></span>목표
+              </span>
+            </div>
+
+            <div class="donut-wrap">
+              <div id="donutChartMount" class="donut-mount" aria-label="현재 자산 배분 도넛 차트"></div>
+            </div>
+
+            <div id="categoryBars" class="category-bars"></div>
+          </section>
+
+          <!-- Execution Checklist Card -->
+          <section class="panel side-panel" aria-label="리밸런싱 실행 체크리스트">
+            <div class="panel-header compact">
+              <h2 class="panel-title">실행 체크리스트</h2>
+              <button type="button" id="copyPlanBtn" class="btn btn-subtle btn-xs">
+                요약 복사
+              </button>
+            </div>
+            <div id="checklistBody" class="checklist-body"></div>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- Confirmation Dialog (replaces native confirm) -->
+  <dialog id="confirmDialog" class="modal-dialog">
+    <div class="modal-card">
+      <h3 id="confirmTitle" class="modal-title">확인</h3>
+      <p id="confirmMessage" class="modal-message"></p>
+      <div class="modal-actions">
+        <button type="button" id="confirmCancelBtn" class="btn btn-ghost btn-sm">취소</button>
+        <button type="button" id="confirmOkBtn" class="btn btn-primary btn-sm">확인</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Toast Container -->
+  <div id="toastRegion" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script src="/static/calculator.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

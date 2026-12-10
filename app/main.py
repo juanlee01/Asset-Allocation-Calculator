@@ -423,6 +423,13 @@ def create_app(
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app.get("/favicon.ico")
+    def serve_favicon() -> Response:
+        ico_path = (STATIC_DIR / "favicon.ico").resolve()
+        if not str(ico_path).startswith(str(STATIC_DIR) + os.sep) or not ico_path.is_file():
+            raise HTTPException(status_code=404, detail="파비콘 파일을 찾을 수 없습니다.")
+        return FileResponse(str(ico_path), media_type="image/x-icon")
+
     @app.get("/")
     def serve_index() -> Response:
         index_path = (STATIC_DIR / "index.html").resolve()

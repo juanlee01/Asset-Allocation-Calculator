@@ -338,4 +338,91 @@ function approxEqual(a, b, tol = 1e-2) {
   assert.equal(post.isWeightValid, true);
 }
 
+// 14. Integer order mode: expensive stock below 1 share stays 0 under budget, affordable stock rounds optimally, exact residual cash
+{
+  const result = Calc.calculatePortfolio({
+    fxRate: 1000,
+    additionalAmount: 900000,
+    additionalCurrency: "KRW",
+    mode: "buy_only",
+    allocationScope: "category",
+    orderUnitMode: "integer",
+    rebalanceBandPct: 0,
+    categoryTargets: { us: 50, kr: 50, bond: 0, gold: 0, cash: 0 },
+    categoryRebalance: { us: true, kr: true, bond: true, gold: true, cash: true },
+    assets: [
+      // US = 4.4M (5 shares * 880k), KR = 4.5M (50 shares * 90k). Total 8.9M + 900k = 9.8M -> 4.9M each
+      // Ideal buys: US +500k (0.568 share), KR +400k (4.44 shares)
+      // Integer optimization under 900k budget:
+      // Floor: US 0 (0), KR 4 (360k). Remaining = 540k (< 880k so US stays 0!).
+      // KR +1 share (90k) -> 450k (err 50k vs 40k -> doesn't improve: |400-360|=40k < |400-450|=50k -> stays 4!).
+      // Residual cash = 900k - 360k = 540k!
+      { id: "voo", category: "us", subtype: "etf", market: "us", symbol: "VOO", currency: "KRW", unitPrice: 880000, quantity: 5, withinCategoryTarget: 100, unit: "주" },
+      { id: "k200", category: "kr", subtype: "etf", market: "kr", symbol: "069500", currency: "KRW", unitPrice: 90000, quantity: 50, withinCategoryTarget: 100, unit: "주" },
+    ],
+  });
+
+  const [voo, k200] = result.rows;
+  assert.equal(voo.action, "hold");
+  assert.equal(voo.subUnitHold, true);
+  assert.equal(voo.deltaQty, 0);
+  assert.equal(k200.action, "buy");
+  assert.equal(k200.deltaQty, 4);
+  approxEqual(k200.deltaKrw, 360000);
+  approxEqual(result.residualCashKrw, 540000);
+}
+
+// 15. Integer order mode: when budget allows AND error shrinks, greedy adds +1 share
+{
+  const result = Calc.calculatePortfolio({
+    fxRate: 1000,
+    additionalAmount: 1000000,
+    additionalCurrency: "KRW",
+    mode: "buy_only",
+    allocationScope: "category",
+    orderUnitMode: "integer",
+    categoryTargets: { us: 100, kr: 0, bond: 0, gold: 0, cash: 0 },
+    categoryRebalance: { us: true, kr: true, bond: true, gold: true, cash: true },
+    assets: [
+      // Ideal buy = 1,000,000, unit price = 600,000 (1.67 shares -> floor 1 = 600k, err 400k; 2 shares = 1.2M > 1M budget -> stays 1 share, residual 400k)
+      { id: "voo", category: "us", subtype: "etf", market: "us", symbol: "VOO", currency: "KRW", unitPrice: 600000, quantity: 5, withinCategoryTarget: 100, unit: "주" },
+    ],
+  });
+  assert.equal(result.rows[0].deltaQty, 1);
+  approxEqual(result.residualCashKrw, 400000);
+}
+
+// 16. Tolerance band (±3%p) skips within-band categories while rebalancing out-of-band categories
+{
+  const result = Calc.calculatePortfolio({
+    fxRate: 1000,
+    additionalAmount: 0,
+    additionalCurrency: "KRW",
+    mode: "rebalance",
+    allocationScope: "category",
+    orderUnitMode: "fractional",
+    rebalanceBandPct: 3,
+    categoryTargets: { us: 50, kr: 30, bond: 20, gold: 0, cash: 0 },
+    categoryRebalance: { us: true, kr: true, bond: true, gold: true, cash: true },
+    assets: [
+      // Total 10M: US = 4.8M (48%, diff -2%p <= 3% -> band_hold), KR = 3.7M (37%, +7%p -> sell), Bond = 1.5M (15%, -5%p -> buy)
+      { id: "u", category: "us", subtype: "etf", market: "us", symbol: "VOO", currency: "KRW", unitPrice: 10000, quantity: 480, withinCategoryTarget: 100, unit: "주" },
+      { id: "k", category: "kr", subtype: "etf", market: "kr", symbol: "069500", currency: "KRW", unitPrice: 10000, quantity: 370, withinCategoryTarget: 100, unit: "주" },
+      { id: "b", category: "bond", subtype: "etf", market: "kr", symbol: "453850", currency: "KRW", unitPrice: 10000, quantity: 150, withinCategoryTarget: 100, unit: "주" },
+    ],
+  });
+
+  const usCat = result.categorySummary.find((c) => c.key === "us");
+  const krCat = result.categorySummary.find((c) => c.key === "kr");
+  const bondCat = result.categorySummary.find((c) => c.key === "bond");
+  assert.equal(usCat.action, "band_hold");
+  approxEqual(usCat.deltaKrw, 0);
+  assert.equal(krCat.action, "sell");
+  approxEqual(krCat.deltaKrw, -700000);
+  assert.equal(bondCat.action, "buy");
+  approxEqual(bondCat.deltaKrw, 500000);
+  // Sell 700k - Buy 500k = +200k residual cash
+  approxEqual(result.residualCashKrw, 200000);
+}
+
 console.log("ALL_CALCULATOR_TESTS_PASSED");

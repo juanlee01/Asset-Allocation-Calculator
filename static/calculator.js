@@ -129,6 +129,129 @@
   const CATEGORY_ORDER = ["us", "kr", "bond", "gold", "cash"];
 
   /**
+   * Optimize integer unit (share/gram) trades under cash budget constraint
+   * to minimize absolute KRW distance from ideal targets without overshooting further than 0.
+   *
+   * @param {Array} rows - mutable child/asset rows that already have ideal continuous `deltaKrw`
+   * @param {number} fxRate
+   * @param {number} effectiveAddKrw
+   * @param {"rebalance"|"buy_only"} mode
+   */
+  function applyIntegerOrderQuantization(rows, fxRate, effectiveAddKrw, mode) {
+    const HOLD_THRESHOLD_KRW = 100;
+
+    // Separate ticker items (integer units) vs cash items (continuous currency)
+    let actualTickerSellKrw = 0;
+    let cashDrawdownKrw = 0;
+    let cashIdealBuyKrw = 0;
+
+    const tickerBuyCandidates = [];
+
+    for (const r of rows) {
+      if (r.action === "locked" || r.action === "band_hold") {
+        continue;
+      }
+
+      if (r.isCash || r.unitPrice <= 0) {
+        if (r.deltaKrw < 0) {
+          cashDrawdownKrw += Math.abs(r.deltaKrw);
+        } else if (r.deltaKrw > 0) {
+          cashIdealBuyKrw += r.deltaKrw;
+        }
+        continue;
+      }
+
+      const unitKrw = r.currency === "USD" ? r.unitPrice * fxRate : r.unitPrice;
+      if (unitKrw <= 0) continue;
+
+      r.idealDeltaKrw = r.deltaKrw;
+
+      if (r.deltaKrw < 0) {
+        // Sell: pick floor or ceil (capped by owned whole units) that minimizes distance to ideal sell
+        const idealAbs = Math.abs(r.deltaKrw);
+        const rawQty = idealAbs / unitKrw;
+        const maxSellable = Math.floor(r.quantity + 1e-9);
+        const qFloor = Math.min(maxSellable, Math.floor(rawQty));
+        const qCeil = Math.min(maxSellable, Math.ceil(rawQty));
+
+        const errFloor = Math.abs(qFloor * unitKrw - idealAbs);
+        const errCeil = Math.abs(qCeil * unitKrw - idealAbs);
+        const chosenSellQty = qCeil > qFloor && errCeil < errFloor ? qCeil : qFloor;
+
+        const actualDeltaKrw = chosenSellQty > 0 ? -chosenSellQty * unitKrw : 0;
+        r.deltaQty = chosenSellQty > 0 ? -chosenSellQty : 0;
+        r.deltaKrw = actualDeltaKrw;
+        r.deltaNative = r.currency === "USD" ? actualDeltaKrw / fxRate : actualDeltaKrw;
+        r.afterKrw = Math.max(0, r.currentKrw + actualDeltaKrw);
+        r.subUnitHold = chosenSellQty === 0 && idealAbs >= HOLD_THRESHOLD_KRW;
+        r.action = chosenSellQty > 0 ? "sell" : "hold";
+        actualTickerSellKrw += Math.abs(actualDeltaKrw);
+      } else if (r.deltaKrw > 0) {
+        tickerBuyCandidates.push({ row: r, unitKrw, idealBuyKrw: r.deltaKrw, qty: 0 });
+      }
+    }
+
+    // Available budget for ticker buys
+    const totalAvailableForTickerBuys =
+      mode === "buy_only"
+        ? Math.max(0, effectiveAddKrw - cashIdealBuyKrw)
+        : Math.max(0, effectiveAddKrw + actualTickerSellKrw + cashDrawdownKrw - cashIdealBuyKrw);
+
+    // Phase 1: safe floor allocation (never exceeds budget)
+    let spent = 0;
+    for (const item of tickerBuyCandidates) {
+      const qFloor = Math.floor(item.idealBuyKrw / item.unitKrw);
+      const cost = qFloor * item.unitKrw;
+      if (qFloor > 0 && spent + cost <= totalAvailableForTickerBuys + 1e-6) {
+        item.qty = qFloor;
+        spent += cost;
+      } else if (qFloor > 0) {
+        const affordable = Math.floor(Math.max(0, totalAvailableForTickerBuys - spent) / item.unitKrw);
+        item.qty = Math.max(0, affordable);
+        spent += item.qty * item.unitKrw;
+      }
+    }
+
+    // Phase 2: greedy error-reduction (+1 unit to whichever affordable item most reduces error > 0)
+    let remainingBudget = Math.max(0, totalAvailableForTickerBuys - spent);
+    let safetyCounter = 0;
+    while (remainingBudget > 0 && safetyCounter < 500) {
+      safetyCounter++;
+      let bestItem = null;
+      let bestImprovement = 0;
+
+      for (const item of tickerBuyCandidates) {
+        if (item.unitKrw > remainingBudget + 1e-6) continue;
+        const currentCost = item.qty * item.unitKrw;
+        const nextCost = (item.qty + 1) * item.unitKrw;
+        const beforeErr = Math.abs(item.idealBuyKrw - currentCost);
+        const afterErr = Math.abs(item.idealBuyKrw - nextCost);
+        const improvement = beforeErr - afterErr;
+        if (improvement > bestImprovement + 1e-6) {
+          bestImprovement = improvement;
+          bestItem = item;
+        }
+      }
+
+      if (!bestItem) break;
+      bestItem.qty += 1;
+      remainingBudget = Math.max(0, remainingBudget - bestItem.unitKrw);
+    }
+
+    // Apply finalized integer buys to candidate rows
+    for (const item of tickerBuyCandidates) {
+      const r = item.row;
+      const actualDeltaKrw = item.qty * item.unitKrw;
+      r.deltaQty = item.qty;
+      r.deltaKrw = actualDeltaKrw;
+      r.deltaNative = r.currency === "USD" ? actualDeltaKrw / fxRate : actualDeltaKrw;
+      r.afterKrw = Math.max(0, r.currentKrw + actualDeltaKrw);
+      r.subUnitHold = item.qty === 0 && item.idealBuyKrw >= HOLD_THRESHOLD_KRW;
+      r.action = item.qty > 0 ? "buy" : "hold";
+    }
+  }
+
+  /**
    * Compute full portfolio metrics, asset-level and category-level rebalancing actions.
    *
    * @param {Object} state
@@ -138,7 +261,10 @@
    * @param {"KRW"|"USD"} state.additionalCurrency
    * @param {"rebalance"|"buy_only"} state.mode
    * @param {"asset"|"category"} [state.allocationScope="asset"]
+   * @param {"fractional"|"integer"} [state.orderUnitMode="fractional"]
+   * @param {number} [state.rebalanceBandPct=0]
    * @param {Object} [state.categoryTargets]
+   * @param {Object} [state.categoryRebalance]
    */
   function calculatePortfolio(state) {
     const assets = Array.isArray(state.assets) ? state.assets : [];
@@ -147,6 +273,8 @@
     const additionalAmount = toFiniteNumber(state.additionalAmount, 0);
     const mode = state.mode === "buy_only" ? "buy_only" : "rebalance";
     const allocationScope = state.allocationScope === "category" ? "category" : "asset";
+    const orderUnitMode = state.orderUnitMode === "integer" ? "integer" : "fractional";
+    const rebalanceBandPct = Math.max(0, Math.min(20, toFiniteNumber(state.rebalanceBandPct, 0)));
     const rawCatTargets =
       state.categoryTargets && typeof state.categoryTargets === "object"
         ? state.categoryTargets
@@ -177,6 +305,9 @@
         isCash: ev.isCash,
         rebalanceEnabled,
         lockedByCategory: false,
+        fixedWeight: null,
+        subUnitHold: false,
+        idealDeltaKrw: 0,
         quantity: ev.quantity,
         unitPrice: ev.unitPrice,
         currentNative: ev.nativeValue,
@@ -195,7 +326,7 @@
         deltaQty: null,
         afterKrw: ev.krwValue,
         afterWeight: 0,
-        action: rebalanceEnabled ? "hold" : "locked", // "buy" | "sell" | "hold" | "locked"
+        action: rebalanceEnabled ? "hold" : "locked", // "buy" | "sell" | "hold" | "locked" | "band_hold"
       };
     });
 
@@ -275,6 +406,24 @@
       r.weightDiff = r.currentWeight - r.targetWeight;
       r.targetKrw = projectedTotalKrw * (r.targetWeight / 100);
 
+      // Tolerance band check (rebalance mode only)
+      const untouchedProjectedWeight =
+        projectedTotalKrw > 0 ? (r.currentKrw / projectedTotalKrw) * 100 : 0;
+      const inBand =
+        mode === "rebalance" &&
+        rebalanceBandPct > 0 &&
+        Math.abs(untouchedProjectedWeight - r.targetWeight) <= rebalanceBandPct + 1e-9;
+
+      if (inBand) {
+        r.deltaKrw = 0;
+        r.deltaNative = 0;
+        r.deltaQty = null;
+        r.afterKrw = r.currentKrw;
+        r.afterWeight = untouchedProjectedWeight;
+        r.action = "band_hold";
+        continue;
+      }
+
       let deltaKrw = assetDeltas[i];
       if (Math.abs(deltaKrw) < HOLD_THRESHOLD_KRW) {
         deltaKrw = 0;
@@ -300,6 +449,23 @@
         assetTotalSellKrw += Math.abs(deltaKrw);
       } else {
         r.action = "hold";
+      }
+    }
+
+    if (allocationScope === "asset" && orderUnitMode === "integer") {
+      applyIntegerOrderQuantization(rows, fxRate, effectiveAddKrw, mode);
+      assetTotalBuyKrw = 0;
+      assetTotalSellKrw = 0;
+      const actualPostTotal = rows.reduce((s, r) => s + r.afterKrw, 0);
+      for (const r of rows) {
+        r.afterWeight =
+          projectedTotalKrw > 0
+            ? (r.afterKrw / projectedTotalKrw) * 100
+            : actualPostTotal > 0
+              ? (r.afterKrw / actualPostTotal) * 100
+              : 0;
+        if (r.deltaKrw > 0) assetTotalBuyKrw += r.deltaKrw;
+        else if (r.deltaKrw < 0) assetTotalSellKrw += Math.abs(r.deltaKrw);
       }
     }
 
@@ -441,113 +607,162 @@
         c.weightDiff = c.currentWeight - c.targetWeight;
         c.targetKrw = projectedTotalKrw * (c.targetWeight / 100);
 
-        let deltaKrw = catDeltas[idx];
-        if (Math.abs(deltaKrw) < HOLD_THRESHOLD_KRW) {
-          deltaKrw = 0;
-        }
+        const untouchedCatProjectedWeight =
+          projectedTotalKrw > 0 ? (c.currentKrw / projectedTotalKrw) * 100 : 0;
+        const catInBand =
+          allocationScope === "category" &&
+          mode === "rebalance" &&
+          rebalanceBandPct > 0 &&
+          Math.abs(untouchedCatProjectedWeight - c.targetWeight) <= rebalanceBandPct + 1e-9;
 
-        c.deltaKrw = deltaKrw;
-        c.deltaUsd = deltaKrw / fxRate;
-        c.afterKrw = Math.max(0, c.currentKrw + deltaKrw);
-        c.afterWeight = projectedTotalKrw > 0 ? (c.afterKrw / projectedTotalKrw) * 100 : 0;
-
-        if (c.rows.length === 1 && !c.rows[0].isCash && c.rows[0].unitPrice > 0) {
-          const only = c.rows[0];
-          const nativeDelta = only.currency === "USD" ? deltaKrw / fxRate : deltaKrw;
-          c.singleAssetDeltaQty = nativeDelta / only.unitPrice;
-          c.singleAssetUnit = only.unit;
-        }
-
-        if (deltaKrw > 0) {
-          c.action = "buy";
-          categoryTotalBuyKrw += deltaKrw;
-        } else if (deltaKrw < 0) {
-          c.action = "sell";
-          categoryTotalSellKrw += Math.abs(deltaKrw);
-        } else {
-          c.action = "hold";
-        }
-
-        // Level 2: distribute category target/delta among enabled child holdings (locked children stay fixed at current KRW)
-        if (allocationScope === "category") {
-          const enabledChildren = [];
-          let lockedChildrenWeightSum = 0;
-          let enabledWithinTargetSum = 0;
-          let excludedChildrenCount = 0;
-
-          for (const r of c.rows) {
-            r.lockedByCategory = false;
-            if (r.rebalanceEnabled) {
-              enabledChildren.push(r);
-              enabledWithinTargetSum += r.withinCategoryTarget;
-              r.fixedWeight = null;
-            } else {
-              excludedChildrenCount += 1;
-              const fixedChildPct =
-                c.afterKrw > 0
-                  ? Math.round(((r.currentKrw / c.afterKrw) * 100) * 10) / 10
-                  : 0;
-              r.fixedWeight = fixedChildPct;
-              lockedChildrenWeightSum += fixedChildPct;
-            }
-          }
-
-          c.withinTargetSum = Math.round((enabledWithinTargetSum + lockedChildrenWeightSum) * 100) / 100;
-          c.isWithinWeightValid =
-            enabledChildren.length === 0 || Math.abs(c.withinTargetSum - 100) < 0.01;
-          c.excludedChildrenCount = excludedChildrenCount;
-
-          let childDeltas = [];
-          if (mode === "buy_only") {
-            const tempRows = enabledChildren.map((r) => ({
-              currentKrw: r.currentKrw,
-              targetWeight: r.withinCategoryTarget,
-            }));
-            childDeltas = allocateBuyOnly(tempRows, Math.max(0, c.deltaKrw));
-          } else {
-            childDeltas = enabledChildren.map((r) => {
-              const childTargetKrw = c.afterKrw * (r.withinCategoryTarget / 100);
-              return childTargetKrw - r.currentKrw;
-            });
-          }
-
-          let enabledIdx = 0;
-          for (const r of c.rows) {
-            if (!r.rebalanceEnabled) {
-              const fixedChildPct =
-                c.afterKrw > 0
-                  ? Math.round(((r.currentKrw / c.afterKrw) * 100) * 10) / 10
-                  : 0;
-              r.fixedWeight = fixedChildPct;
-              r.withinCategoryActiveWeight = r.withinCategoryWeight;
-              r.withinCategoryWeightDiff = 0;
-              r.deltaKrw = 0;
-              r.deltaNative = 0;
-              r.deltaQty = null;
-              r.afterKrw = r.currentKrw;
-              r.afterWeight = fixedChildPct;
-              r.action = "locked";
-              continue;
-            }
-
-            r.withinCategoryActiveWeight = r.withinCategoryWeight;
-            r.withinCategoryWeightDiff = r.withinCategoryWeight - r.withinCategoryTarget;
-
-            let cd = childDeltas[enabledIdx++];
-            if (Math.abs(cd) < HOLD_THRESHOLD_KRW) {
-              cd = 0;
-            }
-            r.deltaKrw = cd;
-            r.deltaNative = r.currency === "USD" ? cd / fxRate : cd;
-            r.deltaQty = !r.isCash && r.unitPrice > 0 ? r.deltaNative / r.unitPrice : null;
-            r.afterKrw = Math.max(0, r.currentKrw + cd);
-            r.afterWeight = c.afterKrw > 0 ? (r.afterKrw / c.afterKrw) * 100 : 0;
-            r.action = cd > 0 ? "buy" : cd < 0 ? "sell" : "hold";
-          }
-        } else {
+        if (catInBand) {
+          c.deltaKrw = 0;
+          c.deltaUsd = 0;
+          c.afterKrw = c.currentKrw;
+          c.afterWeight = untouchedCatProjectedWeight;
+          c.action = "band_hold";
           c.withinTargetSum = 100;
           c.isWithinWeightValid = true;
           c.excludedChildrenCount = 0;
+          for (const r of c.rows) {
+            r.lockedByCategory = false;
+            r.withinCategoryActiveWeight = r.withinCategoryWeight;
+            r.withinCategoryWeightDiff = r.withinCategoryWeight - r.withinCategoryTarget;
+            r.deltaKrw = 0;
+            r.deltaNative = 0;
+            r.deltaQty = null;
+            r.afterKrw = r.currentKrw;
+            r.afterWeight = r.withinCategoryWeight;
+            r.action = r.rebalanceEnabled ? "band_hold" : "locked";
+          }
+        } else {
+          let deltaKrw = catDeltas[idx];
+          if (Math.abs(deltaKrw) < HOLD_THRESHOLD_KRW) {
+            deltaKrw = 0;
+          }
+
+          c.deltaKrw = deltaKrw;
+          c.deltaUsd = deltaKrw / fxRate;
+          c.afterKrw = Math.max(0, c.currentKrw + deltaKrw);
+          c.afterWeight = projectedTotalKrw > 0 ? (c.afterKrw / projectedTotalKrw) * 100 : 0;
+
+          if (c.rows.length === 1 && !c.rows[0].isCash && c.rows[0].unitPrice > 0) {
+            const only = c.rows[0];
+            const nativeDelta = only.currency === "USD" ? deltaKrw / fxRate : deltaKrw;
+            c.singleAssetDeltaQty = nativeDelta / only.unitPrice;
+            c.singleAssetUnit = only.unit;
+          }
+
+          if (deltaKrw > 0) {
+            c.action = "buy";
+            categoryTotalBuyKrw += deltaKrw;
+          } else if (deltaKrw < 0) {
+            c.action = "sell";
+            categoryTotalSellKrw += Math.abs(deltaKrw);
+          } else {
+            c.action = "hold";
+          }
+
+          // Level 2: distribute category target/delta among enabled child holdings
+          if (allocationScope === "category") {
+            const enabledChildren = [];
+            let lockedChildrenWeightSum = 0;
+            let enabledWithinTargetSum = 0;
+            let excludedChildrenCount = 0;
+
+            for (const r of c.rows) {
+              r.lockedByCategory = false;
+              if (r.rebalanceEnabled) {
+                enabledChildren.push(r);
+                enabledWithinTargetSum += r.withinCategoryTarget;
+                r.fixedWeight = null;
+              } else {
+                excludedChildrenCount += 1;
+                const fixedChildPct =
+                  c.afterKrw > 0
+                    ? Math.round(((r.currentKrw / c.afterKrw) * 100) * 10) / 10
+                    : 0;
+                r.fixedWeight = fixedChildPct;
+                lockedChildrenWeightSum += fixedChildPct;
+              }
+            }
+
+            c.withinTargetSum = Math.round((enabledWithinTargetSum + lockedChildrenWeightSum) * 100) / 100;
+            c.isWithinWeightValid =
+              enabledChildren.length === 0 || Math.abs(c.withinTargetSum - 100) < 0.01;
+            c.excludedChildrenCount = excludedChildrenCount;
+
+            let childDeltas = [];
+            if (mode === "buy_only") {
+              const tempRows = enabledChildren.map((r) => ({
+                currentKrw: r.currentKrw,
+                targetWeight: r.withinCategoryTarget,
+              }));
+              childDeltas = allocateBuyOnly(tempRows, Math.max(0, c.deltaKrw));
+            } else {
+              childDeltas = enabledChildren.map((r) => {
+                const childTargetKrw = c.afterKrw * (r.withinCategoryTarget / 100);
+                return childTargetKrw - r.currentKrw;
+              });
+            }
+
+            let enabledIdx = 0;
+            for (const r of c.rows) {
+              if (!r.rebalanceEnabled) {
+                const fixedChildPct =
+                  c.afterKrw > 0
+                    ? Math.round(((r.currentKrw / c.afterKrw) * 100) * 10) / 10
+                    : 0;
+                r.fixedWeight = fixedChildPct;
+                r.withinCategoryActiveWeight = r.withinCategoryWeight;
+                r.withinCategoryWeightDiff = 0;
+                r.deltaKrw = 0;
+                r.deltaNative = 0;
+                r.deltaQty = null;
+                r.afterKrw = r.currentKrw;
+                r.afterWeight = fixedChildPct;
+                r.action = "locked";
+                continue;
+              }
+
+              r.withinCategoryActiveWeight = r.withinCategoryWeight;
+              r.withinCategoryWeightDiff = r.withinCategoryWeight - r.withinCategoryTarget;
+
+              const childUntouchedWithin =
+                c.afterKrw > 0 ? (r.currentKrw / c.afterKrw) * 100 : 0;
+              const childInBand =
+                mode === "rebalance" &&
+                rebalanceBandPct > 0 &&
+                c.rows.length > 1 &&
+                Math.abs(childUntouchedWithin - r.withinCategoryTarget) <= rebalanceBandPct + 1e-9;
+
+              if (childInBand) {
+                enabledIdx++;
+                r.deltaKrw = 0;
+                r.deltaNative = 0;
+                r.deltaQty = null;
+                r.afterKrw = r.currentKrw;
+                r.afterWeight = childUntouchedWithin;
+                r.action = "band_hold";
+                continue;
+              }
+
+              let cd = childDeltas[enabledIdx++];
+              if (Math.abs(cd) < HOLD_THRESHOLD_KRW) {
+                cd = 0;
+              }
+              r.deltaKrw = cd;
+              r.deltaNative = r.currency === "USD" ? cd / fxRate : cd;
+              r.deltaQty = !r.isCash && r.unitPrice > 0 ? r.deltaNative / r.unitPrice : null;
+              r.afterKrw = Math.max(0, r.currentKrw + cd);
+              r.afterWeight = c.afterKrw > 0 ? (r.afterKrw / c.afterKrw) * 100 : 0;
+              r.action = cd > 0 ? "buy" : cd < 0 ? "sell" : "hold";
+            }
+          } else {
+            c.withinTargetSum = 100;
+            c.isWithinWeightValid = true;
+            c.excludedChildrenCount = 0;
+          }
         }
       }
 
@@ -580,6 +795,48 @@
       };
     });
 
+    // In category scope + integer mode, quantize all child trades under global cash budget
+    // and sync each populated category summary to the exact sum of its children's integer trades
+    if (allocationScope === "category" && orderUnitMode === "integer") {
+      applyIntegerOrderQuantization(rows, fxRate, effectiveAddKrw, mode);
+      categoryTotalBuyKrw = 0;
+      categoryTotalSellKrw = 0;
+
+      for (const c of categorySummary) {
+        if (c.action === "locked" || c.action === "band_hold") continue;
+        const catRows = rows.filter((r) => r.category === c.key);
+        if (catRows.length > 0) {
+          const sumDelta = catRows.reduce((s, r) => s + r.deltaKrw, 0);
+          c.deltaKrw = Math.abs(sumDelta) < HOLD_THRESHOLD_KRW ? 0 : sumDelta;
+          c.deltaUsd = c.deltaKrw / fxRate;
+          c.afterKrw = Math.max(0, c.currentKrw + c.deltaKrw);
+          c.afterWeight = projectedTotalKrw > 0 ? (c.afterKrw / projectedTotalKrw) * 100 : 0;
+          c.action = c.deltaKrw > 0 ? "buy" : c.deltaKrw < 0 ? "sell" : "hold";
+          c.subUnitHold =
+            c.action === "hold" && catRows.some((r) => Boolean(r.subUnitHold));
+
+          if (catRows.length === 1 && !catRows[0].isCash && catRows[0].unitPrice > 0) {
+            c.singleAssetDeltaQty = catRows[0].deltaQty;
+            c.singleAssetUnit = catRows[0].unit;
+          }
+
+          for (const r of catRows) {
+            if (r.action === "locked") continue;
+            r.afterWeight = c.afterKrw > 0 ? (r.afterKrw / c.afterKrw) * 100 : 0;
+          }
+        }
+
+        if (c.deltaKrw > 0) categoryTotalBuyKrw += c.deltaKrw;
+        else if (c.deltaKrw < 0) categoryTotalSellKrw += Math.abs(c.deltaKrw);
+      }
+    }
+
+    const finalTotalBuyKrw = allocationScope === "category" ? categoryTotalBuyKrw : assetTotalBuyKrw;
+    const finalTotalSellKrw = allocationScope === "category" ? categoryTotalSellKrw : assetTotalSellKrw;
+    // Residual cash left unallocated after integer rounding or band holds
+    const rawResidualKrw = effectiveAddKrw + finalTotalSellKrw - finalTotalBuyKrw;
+    const residualCashKrw = Math.abs(rawResidualKrw) < HOLD_THRESHOLD_KRW ? 0 : rawResidualKrw;
+
     const activeWeightSumRaw =
       allocationScope === "category" ? categoryTargetWeightSum : assetTargetWeightSum;
     const roundedTargetSum = Math.round(activeWeightSumRaw * 100) / 100;
@@ -592,6 +849,8 @@
       fxRate,
       mode,
       allocationScope,
+      orderUnitMode,
+      rebalanceBandPct,
       additionalAmount,
       additionalCurrency,
       additionalKrw: effectiveAddKrw,
@@ -605,8 +864,9 @@
       targetWeightSum: roundedTargetSum,
       targetWeightDiff: Math.round((roundedTargetSum - 100) * 100) / 100,
       isWeightValid: Math.abs(roundedTargetSum - 100) < 0.01,
-      totalBuyKrw: allocationScope === "category" ? categoryTotalBuyKrw : assetTotalBuyKrw,
-      totalSellKrw: allocationScope === "category" ? categoryTotalSellKrw : assetTotalSellKrw,
+      totalBuyKrw: finalTotalBuyKrw,
+      totalSellKrw: finalTotalSellKrw,
+      residualCashKrw,
       rows,
       categorySummary,
     };

@@ -206,7 +206,9 @@
     additionalAmount: 0,
     additionalCurrency: "KRW",
     mode: "rebalance", // "rebalance" | "buy_only"
-    allocationScope: "asset", // "asset" | "category"
+    orderUnitMode: "fractional", // "fractional" | "integer"
+    rebalanceBandPct: 0, // 0 | 2 | 3 | 5
+    allocationScope: "category",
     categoryTargets: { us: 0, kr: 0, bond: 0, gold: 0, cash: 0 },
     categoryRebalance: { us: true, kr: true, bond: true, gold: true, cash: true },
     collapsedCategories: { us: false, kr: false, bond: false, gold: false, cash: false },
@@ -257,11 +259,12 @@
     weightStatusPill: document.getElementById("weightStatusPill"),
     normalizeWeightsBtn: document.getElementById("normalizeWeightsBtn"),
 
-    scopeAssetBtn: document.getElementById("scopeAssetBtn"),
-    scopeCategoryBtn: document.getElementById("scopeCategoryBtn"),
+    unitFractionalBtn: document.getElementById("unitFractionalBtn"),
+    unitIntegerBtn: document.getElementById("unitIntegerBtn"),
     modeRebalanceBtn: document.getElementById("modeRebalanceBtn"),
     modeBuyOnlyBtn: document.getElementById("modeBuyOnlyBtn"),
-    modeDesc: document.getElementById("modeDesc"),
+    bandRow: document.getElementById("bandRow"),
+    bandChips: Array.from(document.querySelectorAll("[data-band-pct]")),
 
     assetCountLabel: document.getElementById("assetCountLabel"),
     assetTableBody: document.getElementById("assetTableBody"),
@@ -273,7 +276,6 @@
     stockSearchInput: document.getElementById("stockSearchInput"),
     searchSpinner: document.getElementById("searchSpinner"),
     searchDropdown: document.getElementById("searchDropdown"),
-    searchHint: document.getElementById("searchHint"),
 
     addGoldPanel: document.getElementById("addGoldPanel"),
     addGoldSpotBtn: document.getElementById("addGoldSpotBtn"),
@@ -410,6 +412,8 @@
         additionalAmount: state.additionalAmount,
         additionalCurrency: state.additionalCurrency,
         mode: state.mode,
+        orderUnitMode: state.orderUnitMode,
+        rebalanceBandPct: state.rebalanceBandPct,
         allocationScope: state.allocationScope,
         categoryTargets: state.categoryTargets,
         categoryRebalance: state.categoryRebalance,
@@ -456,13 +460,27 @@
     state.additionalAmount = Number.isFinite(addAmt) ? addAmt : 0;
     state.additionalCurrency = parsed.additionalCurrency === "USD" ? "USD" : "KRW";
     state.mode = parsed.mode === "buy_only" ? "buy_only" : "rebalance";
-    state.allocationScope = parsed.allocationScope === "category" ? "category" : "asset";
+    state.orderUnitMode = parsed.orderUnitMode === "integer" ? "integer" : "fractional";
+    const parsedBand = Number(parsed.rebalanceBandPct);
+    state.rebalanceBandPct = [0, 2, 3, 5].includes(parsedBand) ? parsedBand : 0;
+    state.allocationScope = "category";
 
     const cleanCatTargets = { us: 0, kr: 0, bond: 0, gold: 0, cash: 0 };
+    let catTargetSum = 0;
     if (parsed.categoryTargets && typeof parsed.categoryTargets === "object") {
       for (const k of Calc.CATEGORY_ORDER) {
         const val = Number(parsed.categoryTargets[k]);
         cleanCatTargets[k] = Number.isFinite(val) && val >= 0 ? Math.min(100, val) : 0;
+        catTargetSum += cleanCatTargets[k];
+      }
+    }
+    // Migrate legacy flat-mode saves where categoryTargets were empty
+    if (catTargetSum <= 0 && state.assets.length > 0) {
+      for (const a of state.assets) {
+        if (Object.prototype.hasOwnProperty.call(cleanCatTargets, a.category)) {
+          cleanCatTargets[a.category] =
+            Math.round((cleanCatTargets[a.category] + (Number(a.targetWeight) || 0)) * 10) / 10;
+        }
       }
     }
     state.categoryTargets = cleanCatTargets;
@@ -521,7 +539,7 @@
   async function refreshExchangeRate(force, quiet) {
     dom.refreshFxBtn.disabled = true;
     try {
-      const data = await apiGet("/api/exchange?force=" + (force ? "true" : "false"));
+      const data = await apiGet("api/exchange?force=" + (force ? "true" : "false"));
       if (data && Number.isFinite(Number(data.rate)) && Number(data.rate) > 0) {
         state.fxRate = Number(data.rate);
         state.fxManual = false;
@@ -554,7 +572,7 @@
     try {
       const sym = asset.market === "gold_spot" ? "KRX_GOLD" : asset.symbol;
       const url =
-        "/api/quote?market=" +
+        "api/quote?market=" +
         encodeURIComponent(asset.market) +
         "&symbol=" +
         encodeURIComponent(sym) +
@@ -595,7 +613,7 @@
           market: a.market,
           symbol: a.market === "gold_spot" ? "KRX_GOLD" : a.symbol,
         }));
-        const batch = await apiPost("/api/quotes", { items, force: Boolean(force) });
+        const batch = await apiPost("api/quotes", { items, force: Boolean(force) });
         const quotes = batch.quotes || {};
 
         for (const asset of quotable) {
@@ -664,21 +682,19 @@
     dom.addCashPrefix.textContent = state.additionalCurrency === "USD" ? "$" : "₩";
 
     const isBuyOnly = state.mode === "buy_only";
-    const isCatScope = state.allocationScope === "category";
-    dom.scopeAssetBtn.classList.toggle("active", !isCatScope);
-    dom.scopeCategoryBtn.classList.toggle("active", isCatScope);
+    const isInteger = state.orderUnitMode === "integer";
+    dom.unitFractionalBtn.classList.toggle("active", !isInteger);
+    dom.unitIntegerBtn.classList.toggle("active", isInteger);
     dom.modeRebalanceBtn.classList.toggle("active", !isBuyOnly);
     dom.modeBuyOnlyBtn.classList.toggle("active", isBuyOnly);
-
-    if (isCatScope) {
-      dom.modeDesc.textContent = isBuyOnly
-        ? "자산군별 목표 비중에 맞춰 추가금만 배분 (매도 없음)"
-        : "자산군별 목표 비중에 맞춰 매수·매도 금액 계산";
-    } else {
-      dom.modeDesc.textContent = isBuyOnly
-        ? "종목별 목표 비중에 맞춰 추가금만 배분 (매도 없음)"
-        : "종목별 목표 비중에 맞춰 매수·매도 금액 계산";
+    if (dom.bandRow) {
+      dom.bandRow.classList.toggle("dimmed", isBuyOnly);
     }
+    dom.bandChips.forEach(function (chip) {
+      const pct = Number(chip.dataset.bandPct);
+      chip.classList.toggle("active", pct === state.rebalanceBandPct);
+      chip.disabled = isBuyOnly;
+    });
 
     // Update quick preset chip labels based on currency
     const chips = document.querySelectorAll("[data-add-preset]");
@@ -756,14 +772,11 @@
     return label;
   }
 
-  function buildSingleAssetRowElement(asset, rowData, isCategoryScope) {
+  function buildSingleAssetRowElement(asset, rowData) {
     const directCash = isDirectCash(asset);
-    const catLocked = isCategoryScope && state.categoryRebalance[asset.category] === false;
-    const itemLocked = !isCategoryScope && asset.rebalanceEnabled === false;
-    const rowClasses = [];
-    if (isCategoryScope) {
-      rowClasses.push("cat-child-row", asset.category);
-    }
+    const catLocked = state.categoryRebalance[asset.category] === false;
+    const itemLocked = asset.rebalanceEnabled === false;
+    const rowClasses = ["cat-child-row", asset.category];
     if (catLocked || itemLocked) rowClasses.push("row-excluded");
     const tr = el("tr", rowClasses.join(" "));
 
@@ -803,13 +816,7 @@
       if (CATEGORY_LABELS[nextCat] && nextCat !== asset.category) {
         asset.category = nextCat;
         saveState();
-        if (state.allocationScope === "category") {
-          renderAll();
-        } else {
-          catPicker.className = "cat-picker " + nextCat;
-          catLabel.textContent = CATEGORY_LABELS[nextCat];
-          updateCalculatedViews();
-        }
+        renderAll();
         showToast(asset.name + " → " + CATEGORY_LABELS[nextCat] + " 분류로 이동");
       }
     });
@@ -969,7 +976,7 @@
     tdCurWeight.appendChild(curWeightSecondary);
     tr.appendChild(tdCurWeight);
 
-    // 6. Target Weight cell (global % in asset scope, within-category % in category scope)
+    // 6. Target Weight cell (within-category %)
     const isEffectivelyLocked = catLocked || asset.rebalanceEnabled === false;
     const tdTarget = el("td", "col-target num");
     const targetGroup = el(
@@ -981,22 +988,12 @@
     targetInput.min = "0";
     targetInput.max = "100";
     targetInput.step = "0.5";
-    targetInput.value = String(
-      isCategoryScope ? asset.withinCategoryTarget || 0 : asset.targetWeight
-    );
+    targetInput.value = String(asset.withinCategoryTarget || 0);
     targetInput.disabled = isEffectivelyLocked;
-    targetInput.setAttribute(
-      "aria-label",
-      asset.name + (isCategoryScope ? " 자산군 내 목표 비중" : " 목표 비중")
-    );
+    targetInput.setAttribute("aria-label", asset.name + " 자산군 내 목표 비중");
     targetInput.addEventListener("input", function () {
       const val = Number(targetInput.value);
-      const safe = Number.isFinite(val) && val >= 0 ? Math.min(100, val) : 0;
-      if (isCategoryScope) {
-        asset.withinCategoryTarget = safe;
-      } else {
-        asset.targetWeight = safe;
-      }
+      asset.withinCategoryTarget = Number.isFinite(val) && val >= 0 ? Math.min(100, val) : 0;
       saveState();
       updateCalculatedViews();
     });
@@ -1057,9 +1054,8 @@
       targetDiffEl,
       actionPill,
       actionSub,
-      isCategoryScope,
       storedTargetGetter: function () {
-        return isCategoryScope ? asset.withinCategoryTarget || 0 : asset.targetWeight;
+        return asset.withinCategoryTarget || 0;
       },
     });
     updateSingleRowDisplay(rowData);
@@ -1289,18 +1285,27 @@
       refs.targetDiffEl.textContent = diff.toFixed(1) + "%p 부족";
     }
 
+    if (catSummary.action === "band_hold") {
+      refs.actionPill.className = "action-pill band";
+      refs.actionPill.textContent = "밴드 내 유지";
+      refs.actionSub.textContent =
+        "±" + state.rebalanceBandPct + "%p 이내 · → " + formatPct(catSummary.afterWeight);
+      return;
+    }
+
     if (catSummary.action === "buy") {
       refs.actionPill.className = "action-pill buy";
-      refs.actionPill.textContent = "매수 +" + formatKrw(catSummary.deltaKrw);
+      refs.actionPill.textContent = "매수 " + formatKrw(Math.abs(catSummary.deltaKrw));
     } else if (catSummary.action === "sell") {
       refs.actionPill.className = "action-pill sell";
-      refs.actionPill.textContent = "매도 -" + formatKrw(Math.abs(catSummary.deltaKrw));
+      refs.actionPill.textContent = "매도 " + formatKrw(Math.abs(catSummary.deltaKrw));
     } else {
       refs.actionPill.className = "action-pill hold";
       refs.actionPill.textContent = "유지";
     }
 
     const subParts = [];
+    const isIntMode = state.orderUnitMode === "integer";
     if (catSummary.action !== "hold") {
       if (catSummary.allUsd) {
         subParts.push(formatUsd(Math.abs(catSummary.deltaUsd)));
@@ -1309,10 +1314,14 @@
         catSummary.singleAssetDeltaQty !== null &&
         Number.isFinite(catSummary.singleAssetDeltaQty)
       ) {
-        subParts.push(
-          "약 " + qtyFmt.format(Math.abs(catSummary.singleAssetDeltaQty)) + catSummary.singleAssetUnit
-        );
+        const qtyPrefix = isIntMode ? "" : "약 ";
+        const qtyText = isIntMode
+          ? krwFmt.format(Math.round(Math.abs(catSummary.singleAssetDeltaQty)))
+          : qtyFmt.format(Math.abs(catSummary.singleAssetDeltaQty));
+        subParts.push(qtyPrefix + qtyText + catSummary.singleAssetUnit);
       }
+    } else if (catSummary.subUnitHold) {
+      subParts.push("1주 미만 유지");
     }
     subParts.push("→ " + formatPct(catSummary.afterWeight));
     refs.actionSub.textContent = subParts.join(" · ");
@@ -1320,11 +1329,10 @@
 
   function updateToggleAllGroupsButton() {
     if (!dom.toggleAllGroupsBtn) return;
-    const isCatScope = state.allocationScope === "category";
     const populatedCats = Calc.CATEGORY_ORDER.filter((k) =>
       state.assets.some((a) => a.category === k)
     );
-    dom.toggleAllGroupsBtn.hidden = !isCatScope || populatedCats.length === 0;
+    dom.toggleAllGroupsBtn.hidden = populatedCats.length === 0;
     if (!dom.toggleAllGroupsBtn.hidden) {
       const allCollapsed = populatedCats.every((k) => Boolean(state.collapsedCategories[k]));
       dom.toggleAllGroupsBtn.textContent = allCollapsed ? "모두 펼치기" : "모두 접기";
@@ -1336,39 +1344,29 @@
     ui.rowRefs.clear();
     ui.catRowRefs.clear();
 
-    const isCategoryScope = state.allocationScope === "category";
     const hasAssets = state.assets.length > 0;
-    dom.emptyState.hidden = hasAssets || isCategoryScope;
+    dom.emptyState.hidden = hasAssets;
     dom.assetCountLabel.textContent = "총 " + state.assets.length + "개 종목";
     updateToggleAllGroupsButton();
 
-    const rowDataById = new Map(calcResult.rows.map((r) => [r.id, r]));
-
-    if (isCategoryScope) {
-      for (const catSummary of calcResult.categorySummary) {
-        dom.assetTableBody.appendChild(buildCategoryGroupRowElement(catSummary));
-        if (state.collapsedCategories[catSummary.key]) {
-          continue;
-        }
-        const catAssets = state.assets.filter((a) => a.category === catSummary.key);
-        for (const asset of catAssets) {
-          const rowData = rowDataById.get(asset.id);
-          if (rowData) {
-            dom.assetTableBody.appendChild(
-              buildSingleAssetRowElement(asset, rowData, true)
-            );
-          }
-        }
-      }
+    if (!hasAssets) {
       return;
     }
 
-    for (let i = 0; i < state.assets.length; i++) {
-      const asset = state.assets[i];
-      const rowData = calcResult.rows[i];
-      dom.assetTableBody.appendChild(
-        buildSingleAssetRowElement(asset, rowData, false)
-      );
+    const rowDataById = new Map(calcResult.rows.map((r) => [r.id, r]));
+
+    for (const catSummary of calcResult.categorySummary) {
+      dom.assetTableBody.appendChild(buildCategoryGroupRowElement(catSummary));
+      if (state.collapsedCategories[catSummary.key]) {
+        continue;
+      }
+      const catAssets = state.assets.filter((a) => a.category === catSummary.key);
+      for (const asset of catAssets) {
+        const rowData = rowDataById.get(asset.id);
+        if (rowData) {
+          dom.assetTableBody.appendChild(buildSingleAssetRowElement(asset, rowData));
+        }
+      }
     }
   }
 
@@ -1380,13 +1378,8 @@
     refs.valSecondary.textContent =
       rowData.currency === "USD" ? formatUsd(rowData.currentNative) : "";
 
-    if (refs.isCategoryScope) {
-      refs.curWeightPrimary.textContent = formatPct(rowData.withinCategoryWeight);
-      refs.curWeightSecondary.textContent = "전체 " + formatPct(rowData.currentWeight);
-    } else {
-      refs.curWeightPrimary.textContent = formatPct(rowData.currentWeight);
-      refs.curWeightSecondary.textContent = "";
-    }
+    refs.curWeightPrimary.textContent = formatPct(rowData.withinCategoryWeight);
+    refs.curWeightSecondary.textContent = "전체 " + formatPct(rowData.currentWeight);
 
     if (rowData.action === "locked") {
       if (refs.targetInput && refs.targetInput.disabled) {
@@ -1409,10 +1402,10 @@
     }
 
     if (refs.targetDiffEl) {
-      const diff = refs.isCategoryScope ? rowData.withinCategoryWeightDiff : rowData.weightDiff;
+      const diff = rowData.withinCategoryWeightDiff;
       if (Math.abs(diff) < 0.05) {
         refs.targetDiffEl.className = "val-secondary";
-        refs.targetDiffEl.textContent = refs.isCategoryScope ? "군 내 일치" : "목표 일치";
+        refs.targetDiffEl.textContent = "군 내 일치";
       } else if (diff > 0) {
         refs.targetDiffEl.className = "val-secondary diff-pos";
         refs.targetDiffEl.textContent = "+" + diff.toFixed(1) + "%p 초과";
@@ -1423,25 +1416,40 @@
     }
 
     if (refs.actionPill && refs.actionSub) {
+      if (rowData.action === "band_hold") {
+        refs.actionPill.className = "action-pill band";
+        refs.actionPill.textContent = "밴드 내 유지";
+        refs.actionSub.textContent =
+          "±" + state.rebalanceBandPct + "%p 이내 · → " + formatPct(rowData.afterWeight);
+        return;
+      }
+
       if (rowData.action === "buy") {
         refs.actionPill.className = "action-pill buy";
-        refs.actionPill.textContent = "매수 +" + formatKrw(rowData.deltaKrw);
+        refs.actionPill.textContent = "매수 " + formatKrw(Math.abs(rowData.deltaKrw));
       } else if (rowData.action === "sell") {
         refs.actionPill.className = "action-pill sell";
-        refs.actionPill.textContent = "매도 -" + formatKrw(Math.abs(rowData.deltaKrw));
+        refs.actionPill.textContent = "매도 " + formatKrw(Math.abs(rowData.deltaKrw));
       } else {
         refs.actionPill.className = "action-pill hold";
         refs.actionPill.textContent = "유지";
       }
 
       const subParts = [];
+      const isIntMode = state.orderUnitMode === "integer";
       if (rowData.action !== "hold") {
         if (rowData.currency === "USD") {
           subParts.push(formatUsd(Math.abs(rowData.deltaNative)));
         }
         if (rowData.deltaQty !== null && Number.isFinite(rowData.deltaQty)) {
-          subParts.push("약 " + qtyFmt.format(Math.abs(rowData.deltaQty)) + rowData.unit);
+          const qtyPrefix = isIntMode ? "" : "약 ";
+          const qtyText = isIntMode
+            ? krwFmt.format(Math.round(Math.abs(rowData.deltaQty)))
+            : qtyFmt.format(Math.abs(rowData.deltaQty));
+          subParts.push(qtyPrefix + qtyText + rowData.unit);
         }
+      } else if (rowData.subUnitHold) {
+        subParts.push("1" + rowData.unit + " 미만 유지");
       }
       subParts.push("→ " + formatPct(rowData.afterWeight));
       refs.actionSub.textContent = subParts.join(" · ");
@@ -1472,9 +1480,7 @@
 
     dom.weightSumValue.textContent = formatPct(calc.targetWeightSum, 1);
 
-    const hasTargets =
-      state.allocationScope === "category" ? calc.targetWeightSum > 0 : state.assets.length > 0;
-    if (!hasTargets && state.assets.length === 0) {
+    if (state.assets.length === 0 && calc.targetWeightSum <= 0) {
       if (dom.weightInlineBox) dom.weightInlineBox.className = "weight-inline-box";
       dom.weightStatusPill.className = "kpi-pill muted";
       dom.weightStatusPill.textContent = "대기";
@@ -1592,7 +1598,7 @@
       nameWrap.appendChild(swatch);
       nameWrap.appendChild(document.createTextNode(cat.label));
 
-      const isCatLocked = calc.allocationScope === "category" && !cat.rebalanceEnabled;
+      const isCatLocked = !cat.rebalanceEnabled;
       const nums = el(
         "span",
         "cat-bar-nums",
@@ -1625,54 +1631,43 @@
   function renderChecklist(calc) {
     dom.checklistBody.replaceChildren();
 
-    const isCategoryScope = calc.allocationScope === "category";
-    let entries;
-    if (isCategoryScope) {
-      entries = [];
-      for (const c of calc.categorySummary) {
-        if (!c.rebalanceEnabled) continue;
-        const catRows = calc.rows.filter((r) => r.category === c.key);
-        if (catRows.length === 0) {
-          if (c.action === "buy" || c.action === "sell") {
-            entries.push({
-              id: "cat:" + c.key,
-              name: "[" + c.label + "] 신규 편입",
-              action: c.action,
-              deltaKrw: c.deltaKrw,
-              subText: "자산군 신규 배분",
-            });
-          }
-          continue;
-        }
-        for (const r of catRows) {
-          if (r.action !== "buy" && r.action !== "sell") continue;
+    const entries = [];
+    for (const c of calc.categorySummary) {
+      if (!c.rebalanceEnabled) continue;
+      const catRows = calc.rows.filter((r) => r.category === c.key);
+      if (catRows.length === 0) {
+        if (c.action === "buy" || c.action === "sell") {
           entries.push({
-            id: "cat_item:" + r.id,
-            name: "[" + c.label + "] " + r.name,
-            action: r.action,
-            deltaKrw: r.deltaKrw,
-            subText:
-              r.deltaQty !== null
-                ? "약 " + qtyFmt.format(Math.abs(r.deltaQty)) + r.unit
-                : r.currency === "USD"
-                  ? formatUsd(Math.abs(r.deltaNative))
-                  : "현금 이동",
+            id: "cat:" + c.key,
+            name: "[" + c.label + "] 신규 편입",
+            action: c.action,
+            deltaKrw: c.deltaKrw,
+            subText: "자산군 신규 배분",
           });
         }
+        continue;
       }
-    } else {
-      entries = calc.rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        action: r.action,
-        deltaKrw: r.deltaKrw,
-        subText:
+      for (const r of catRows) {
+        if (r.action !== "buy" && r.action !== "sell") continue;
+        const isIntMode = calc.orderUnitMode === "integer";
+        const qtyStr =
           r.deltaQty !== null
-            ? "약 " + qtyFmt.format(Math.abs(r.deltaQty)) + r.unit
+            ? (isIntMode ? "" : "약 ") +
+              (isIntMode
+                ? krwFmt.format(Math.round(Math.abs(r.deltaQty)))
+                : qtyFmt.format(Math.abs(r.deltaQty))) +
+              r.unit
             : r.currency === "USD"
               ? formatUsd(Math.abs(r.deltaNative))
-              : "현금 이동",
-      }));
+              : "현금 이동";
+        entries.push({
+          id: "cat_item:" + r.id,
+          name: "[" + c.label + "] " + r.name,
+          action: r.action,
+          deltaKrw: r.deltaKrw,
+          subText: qtyStr,
+        });
+      }
     }
 
     const sells = entries.filter((e) => e.action === "sell");
@@ -1682,13 +1677,11 @@
 
     if (sells.length === 0 && buys.length === 0) {
       const msg =
-        state.assets.length === 0 && !isCategoryScope
+        state.assets.length === 0
           ? "자산을 추가하면 매수·매도 실행 내역이 표시됩니다."
           : state.mode === "buy_only" && calc.additionalKrw <= 0
             ? "매수 전용 모드입니다. 추가 투자금을 입력하면 매수 배분이 계산됩니다."
-            : isCategoryScope
-              ? "모든 자산군과 종목이 목표 비중과 일치합니다."
-              : "현재 모든 자산이 목표 비중과 일치합니다.";
+            : "모든 자산군과 종목이 목표 비중과 일치합니다.";
       dom.checklistBody.appendChild(el("div", "checklist-empty", msg));
       return;
     }
@@ -1718,8 +1711,7 @@
         left.appendChild(el("div", "check-item-name", r.name));
         left.appendChild(el("div", "check-item-sub", r.subText));
 
-        const amtText =
-          (kind === "buy" ? "+" : "-") + formatKrw(Math.abs(r.deltaKrw));
+        const amtText = formatKrw(Math.abs(r.deltaKrw));
         const right = el("div", "check-item-amt " + kind, amtText);
 
         content.appendChild(left);
@@ -1740,6 +1732,37 @@
       buys,
       checklistBuyTotal
     );
+
+    if (
+      (calc.orderUnitMode === "integer" || calc.rebalanceBandPct > 0) &&
+      Math.abs(calc.residualCashKrw) >= 100
+    ) {
+      const box = el("div", "residual-cash-box");
+      const left = el("div");
+      const isPositive = calc.residualCashKrw > 0;
+      left.appendChild(
+        el(
+          "div",
+          "residual-cash-label",
+          isPositive ? "예상 잔여 현금" : "예상 부족 현금"
+        )
+      );
+      left.appendChild(
+        el(
+          "div",
+          "residual-cash-sub",
+          isPositive ? "정수 주수·밴드 유지 후 남는 금액" : "밴드 매도 생략으로 추가 필요"
+        )
+      );
+      const val = el(
+        "div",
+        "residual-cash-val" + (isPositive ? "" : " neg"),
+        (isPositive ? "+" : "-") + formatKrw(Math.abs(calc.residualCashKrw))
+      );
+      box.appendChild(left);
+      box.appendChild(val);
+      dom.checklistBody.appendChild(box);
+    }
   }
 
   function updateCalculatedViews() {
@@ -1784,20 +1807,14 @@
       dom.stockSearchInput.value = "";
       dom.stockSearchInput.placeholder =
         "미국 주식·ETF 또는 국내 상장 미국 ETF 검색 · 예: 엔비디아, VOO, TIGER 미국S&P500";
-      dom.searchHint.textContent =
-        "미국 시총 Top 100 기업·인기 ETF 및 국내 상장 미국 ETF를 한글·초성으로 바로 검색할 수 있습니다.";
     } else if (cat === "kr") {
       dom.stockSearchInput.value = "";
       dom.stockSearchInput.placeholder =
         "국내 주식·ETF명(중간 단어·초성) 또는 6자리 코드 · 예: 삼성전자, 미국S&P500, 미국30년국채";
-      dom.searchHint.textContent =
-        "국내 상장 전체 ETF(~1,200개)와 개별주를 검색할 수 있으며, 추가 후 배지를 눌러 자산군을 자유롭게 옮길 수 있습니다.";
     } else if (cat === "bond") {
       dom.stockSearchInput.value = "";
       dom.stockSearchInput.placeholder =
         "미국채·국고채·회사채 ETF 검색 · 예: TLT, SGOV, 미국30년국채, 국고채10년";
-      dom.searchHint.textContent =
-        "미국 상장 채권 ETF(USD)와 국내 상장 채권 ETF(KRW)를 한 번에 검색합니다.";
     }
   }
 
@@ -1854,7 +1871,7 @@
     dom.searchSpinner.hidden = false;
     try {
       const data = await apiGet(
-        "/api/search?market=" +
+        "api/search?market=" +
           encodeURIComponent(market) +
           "&q=" +
           encodeURIComponent(query) +
@@ -1881,7 +1898,7 @@
   async function runGoldEtfSearch(query) {
     try {
       const data = await apiGet(
-        "/api/search?market=gold&q=" + encodeURIComponent(query) + "&limit=8"
+        "api/search?market=gold&q=" + encodeURIComponent(query) + "&limit=8"
       );
       ui.goldResults = Array.isArray(data.results) ? data.results : [];
       ui.goldIndex = ui.goldResults.length > 0 ? 0 : -1;
@@ -1913,7 +1930,7 @@
 
     try {
       const q = await apiGet(
-        "/api/quote?market=" +
+        "api/quote?market=" +
           encodeURIComponent(quoteMarket) +
           "&symbol=" +
           encodeURIComponent(item.symbol)
@@ -1980,7 +1997,7 @@
     let manualPrice = false;
 
     try {
-      const q = await apiGet("/api/quote?market=gold_spot&symbol=KRX_GOLD");
+      const q = await apiGet("api/quote?market=gold_spot&symbol=KRX_GOLD");
       if (q && Number.isFinite(Number(q.price)) && Number(q.price) > 0) {
         price = Number(q.price);
         changePct = Number.isFinite(Number(q.change_pct)) ? Number(q.change_pct) : null;
@@ -2036,57 +2053,67 @@
     }
     lines.push(
       "분배 방식: " +
-        (calc.allocationScope === "category" ? "자산군별" : "종목별") +
+        (calc.mode === "buy_only" ? "매수 전용 (매도 없음)" : "전체 리밸런싱") +
         " · " +
-        (calc.mode === "buy_only" ? "매수 전용 (매도 없음)" : "전체 리밸런싱")
+        (calc.orderUnitMode === "integer" ? "1주 정수" : "소수점(금액)") +
+        (calc.mode === "rebalance" && calc.rebalanceBandPct > 0
+          ? " · 허용 오차 ±" + calc.rebalanceBandPct + "%"
+          : "")
     );
     lines.push("");
 
-    if (calc.allocationScope === "category") {
-      const catSells = calc.categorySummary.filter((c) => c.action === "sell");
-      const catBuys = calc.categorySummary.filter((c) => c.action === "buy");
-      if (catSells.length > 0) {
-        lines.push("■ 매도 자산군");
-        for (const c of catSells) {
-          lines.push("- " + c.label + ": -" + formatKrw(Math.abs(c.deltaKrw)));
+    const sellLines = [];
+    const buyLines = [];
+    const isIntMode = calc.orderUnitMode === "integer";
+    for (const c of calc.categorySummary) {
+      if (!c.rebalanceEnabled) continue;
+      const catRows = calc.rows.filter((r) => r.category === c.key);
+      if (catRows.length === 0) {
+        if (c.action === "buy") {
+          buyLines.push("- [" + c.label + "] 신규 편입: " + formatKrw(Math.abs(c.deltaKrw)));
         }
-        lines.push("");
+        continue;
       }
-      if (catBuys.length > 0) {
-        lines.push("■ 매수 자산군");
-        for (const c of catBuys) {
-          lines.push("- " + c.label + ": +" + formatKrw(c.deltaKrw));
+      for (const r of catRows) {
+        const qtyPart =
+          r.deltaQty !== null
+            ? " (" +
+              (isIntMode ? "" : "약 ") +
+              (isIntMode
+                ? krwFmt.format(Math.round(Math.abs(r.deltaQty)))
+                : qtyFmt.format(Math.abs(r.deltaQty))) +
+              r.unit +
+              ")"
+            : "";
+        if (r.action === "sell") {
+          sellLines.push("- [" + c.label + "] " + r.name + ": " + formatKrw(Math.abs(r.deltaKrw)) + qtyPart);
+        } else if (r.action === "buy") {
+          buyLines.push("- [" + c.label + "] " + r.name + ": " + formatKrw(Math.abs(r.deltaKrw)) + qtyPart);
         }
       }
-      if (catSells.length === 0 && catBuys.length === 0) {
-        lines.push("조정할 자산군이 없습니다.");
-      }
-    } else {
-      const sells = calc.rows.filter((r) => r.action === "sell");
-      const buys = calc.rows.filter((r) => r.action === "buy");
+    }
 
-      if (sells.length > 0) {
-        lines.push("■ 매도");
-        for (const r of sells) {
-          const qtyPart =
-            r.deltaQty !== null ? " (약 " + qtyFmt.format(Math.abs(r.deltaQty)) + r.unit + ")" : "";
-          lines.push("- " + r.name + ": -" + formatKrw(Math.abs(r.deltaKrw)) + qtyPart);
-        }
-        lines.push("");
-      }
-
-      if (buys.length > 0) {
-        lines.push("■ 매수");
-        for (const r of buys) {
-          const qtyPart =
-            r.deltaQty !== null ? " (약 " + qtyFmt.format(Math.abs(r.deltaQty)) + r.unit + ")" : "";
-          lines.push("- " + r.name + ": +" + formatKrw(r.deltaKrw) + qtyPart);
-        }
-      }
-
-      if (sells.length === 0 && buys.length === 0) {
-        lines.push("조정할 항목이 없습니다.");
-      }
+    if (sellLines.length > 0) {
+      lines.push("■ 매도");
+      lines.push.apply(lines, sellLines);
+      lines.push("");
+    }
+    if (buyLines.length > 0) {
+      lines.push("■ 매수");
+      lines.push.apply(lines, buyLines);
+    }
+    if (sellLines.length === 0 && buyLines.length === 0) {
+      lines.push("조정할 항목이 없습니다.");
+    }
+    if (
+      (calc.orderUnitMode === "integer" || calc.rebalanceBandPct > 0) &&
+      Math.abs(calc.residualCashKrw) >= 100
+    ) {
+      lines.push("");
+      lines.push(
+        (calc.residualCashKrw > 0 ? "예상 잔여 현금: +" : "예상 부족 현금: -") +
+          formatKrw(Math.abs(calc.residualCashKrw))
+      );
     }
 
     try {
@@ -2106,6 +2133,8 @@
       additionalAmount: state.additionalAmount,
       additionalCurrency: state.additionalCurrency,
       mode: state.mode,
+      orderUnitMode: state.orderUnitMode,
+      rebalanceBandPct: state.rebalanceBandPct,
       allocationScope: state.allocationScope,
       categoryTargets: state.categoryTargets,
       categoryRebalance: state.categoryRebalance,
@@ -2208,38 +2237,6 @@
       });
     });
 
-    // Allocation scope toggle (종목별 | 자산군별)
-    dom.scopeAssetBtn.addEventListener("click", function () {
-      if (state.allocationScope !== "asset") {
-        state.allocationScope = "asset";
-        saveState();
-        renderAll();
-      }
-    });
-
-    dom.scopeCategoryBtn.addEventListener("click", function () {
-      if (state.allocationScope !== "category") {
-        // Auto-seed categoryTargets from current item target weights on first switch
-        const existingSum = Calc.CATEGORY_ORDER.reduce(
-          (s, k) => s + (Number(state.categoryTargets[k]) || 0),
-          0
-        );
-        if (existingSum <= 0 && state.assets.length > 0) {
-          const seeded = { us: 0, kr: 0, bond: 0, gold: 0, cash: 0 };
-          for (const a of state.assets) {
-            if (Object.prototype.hasOwnProperty.call(seeded, a.category)) {
-              seeded[a.category] = Math.round((seeded[a.category] + (Number(a.targetWeight) || 0)) * 10) / 10;
-            }
-          }
-          state.categoryTargets = seeded;
-        }
-        ensureWithinCategoryTargets();
-        state.allocationScope = "category";
-        saveState();
-        renderAll();
-      }
-    });
-
     // Collapse / Expand all category groups
     if (dom.toggleAllGroupsBtn) {
       dom.toggleAllGroupsBtn.addEventListener("click", function () {
@@ -2254,6 +2251,38 @@
         renderAll();
       });
     }
+
+    // Order unit mode toggle (소수점 | 1주 정수)
+    dom.unitFractionalBtn.addEventListener("click", function () {
+      if (state.orderUnitMode !== "fractional") {
+        state.orderUnitMode = "fractional";
+        saveState();
+        syncTopControls();
+        updateCalculatedViews();
+      }
+    });
+
+    dom.unitIntegerBtn.addEventListener("click", function () {
+      if (state.orderUnitMode !== "integer") {
+        state.orderUnitMode = "integer";
+        saveState();
+        syncTopControls();
+        updateCalculatedViews();
+      }
+    });
+
+    // Tolerance band chips (없음 | ±2% | ±3% | ±5%)
+    dom.bandChips.forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        const pct = Number(chip.dataset.bandPct);
+        if ([0, 2, 3, 5].includes(pct) && pct !== state.rebalanceBandPct) {
+          state.rebalanceBandPct = pct;
+          saveState();
+          syncTopControls();
+          updateCalculatedViews();
+        }
+      });
+    });
 
     // Mode toggle
     dom.modeRebalanceBtn.addEventListener("click", function () {
@@ -2274,24 +2303,17 @@
       }
     });
 
-    // Normalize weights to 100% (preserving locked fixed weights on unified 100% scale)
+    // Normalize category weights to 100% (preserving locked fixed weights on unified 100% scale)
     dom.normalizeWeightsBtn.addEventListener("click", function () {
       const calcNow = Calc.calculatePortfolio(state);
-      if (state.allocationScope === "category") {
-        const lockedCatPct = calcNow.categorySummary
-          .filter((c) => !c.rebalanceEnabled)
-          .reduce((s, c) => s + (c.fixedWeight || 0), 0);
-        state.categoryTargets = Calc.normalizeCategoryTargets(
-          state.categoryTargets,
-          state.categoryRebalance,
-          lockedCatPct
-        );
-      } else {
-        const lockedAssetPct = calcNow.rows
-          .filter((r) => !r.rebalanceEnabled)
-          .reduce((s, r) => s + (r.fixedWeight || 0), 0);
-        state.assets = Calc.normalizeTargetWeights(state.assets, lockedAssetPct);
-      }
+      const lockedCatPct = calcNow.categorySummary
+        .filter((c) => !c.rebalanceEnabled)
+        .reduce((s, c) => s + (c.fixedWeight || 0), 0);
+      state.categoryTargets = Calc.normalizeCategoryTargets(
+        state.categoryTargets,
+        state.categoryRebalance,
+        lockedCatPct
+      );
       saveState();
       renderAll();
       showToast("고정 비중을 유지한 채 목표 비중 합계를 100%로 맞췄습니다.", "success");

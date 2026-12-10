@@ -12,7 +12,14 @@ from app.main import create_app
 
 class TestApiEndpointsAndSecurity(unittest.TestCase):
     def setUp(self) -> None:
-        self.app = create_app(cache_ttl=60.0, rate_limit_max=30, rate_limit_window=60.0)
+        self.app = create_app(
+            cache_ttl=60.0,
+            force_cooldown=15.0,
+            rate_limit_max=30,
+            rate_limit_window=60.0,
+            upstream_limit_1m=40,
+            upstream_limit_10m=180,
+        )
         self.client = TestClient(self.app)
 
     def test_index_and_security_headers(self) -> None:
@@ -21,16 +28,20 @@ class TestApiEndpointsAndSecurity(unittest.TestCase):
         self.assertIn("text/html", resp.headers["content-type"])
         self.assertEqual(resp.headers["x-content-type-options"], "nosniff")
         self.assertEqual(resp.headers["x-frame-options"], "DENY")
+        self.assertEqual(resp.headers["x-robots-tag"], "noindex, nofollow")
         self.assertIn("default-src 'self'", resp.headers["content-security-policy"])
         self.assertNotIn("unsafe-inline", resp.headers["content-security-policy"])
         self.assertIn("camera=()", resp.headers["permissions-policy"])
+        # Relative asset paths work both at / and under subpaths like /asset/
+        self.assertIn('href="static/styles.css"', resp.text)
+        self.assertIn('src="static/app.js"', resp.text)
 
     def test_disallowed_http_methods_blocked(self) -> None:
         for method in ("PUT", "DELETE", "PATCH"):
             resp = self.client.request(method, "/api/health")
             self.assertEqual(resp.status_code, 405)
 
-    def test_exchange_endpoint_caches_and_sets_no_store(self) -> None:
+    def test_exchange_endpoint_caches_and_enforces_force_cooldown(self) -> None:
         mock_fx = {
             "pair": "USD/KRW",
             "rate": 1390.5,
@@ -50,10 +61,56 @@ class TestApiEndpointsAndSecurity(unittest.TestCase):
             # Second call served from cache
             self.assertEqual(mocked.call_count, 1)
 
-            # Force bypasses cache
+            # Force within 15s cooldown reuses recent cache without upstream call
             r3 = self.client.get("/api/exchange?force=true")
             self.assertEqual(r3.status_code, 200)
+            self.assertEqual(mocked.call_count, 1)
+
+        # With cooldown disabled, force bypasses cache
+        no_cd_app = create_app(cache_ttl=60.0, force_cooldown=0.0)
+        no_cd_client = TestClient(no_cd_app)
+        with patch("app.main.get_usd_krw", return_value=mock_fx) as mocked:
+            no_cd_client.get("/api/exchange")
+            no_cd_client.get("/api/exchange?force=true")
             self.assertEqual(mocked.call_count, 2)
+
+    def test_upstream_budget_returns_429_or_stale_fallback(self) -> None:
+        tight_upstream_app = create_app(
+            cache_ttl=1.0,
+            force_cooldown=0.0,
+            rate_limit_max=100,
+            upstream_limit_1m=1,
+            upstream_limit_10m=1,
+        )
+        client = TestClient(tight_upstream_app)
+        q1 = {"symbol": "VOO", "market": "us", "price": 545.2, "currency": "USD", "unit": "주"}
+        with patch("app.main.get_us_quote", return_value=q1) as mocked:
+            # First call consumes the single upstream budget slot
+            r1 = client.get("/api/quote?market=us&symbol=VOO")
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(mocked.call_count, 1)
+
+            # Same symbol with force=true falls back to stale/cached value when budget is exhausted
+            r2 = client.get("/api/quote?market=us&symbol=VOO&force=true")
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.json()["price"], 545.2)
+            self.assertEqual(mocked.call_count, 1)
+
+            # Uncached new symbol gets 429 cleanly without hitting upstream
+            r3 = client.get("/api/quote?market=us&symbol=AAPL")
+            self.assertEqual(r3.status_code, 429)
+            self.assertEqual(mocked.call_count, 1)
+
+    def test_proxy_headers_separate_client_rate_limits(self) -> None:
+        proxy_app = create_app(rate_limit_max=1, rate_limit_window=60.0, trust_proxy_headers=True)
+        client = TestClient(proxy_app)
+        # TestClient peer is "testclient" (non-IP), so test _resolve_client_ip directly via private peer
+        from app.main import _is_trusted_proxy_ip
+
+        self.assertTrue(_is_trusted_proxy_ip("172.18.0.2"))
+        self.assertTrue(_is_trusted_proxy_ip("127.0.0.1"))
+        self.assertFalse(_is_trusted_proxy_ip("8.8.8.8"))
+        self.assertEqual(client.get("/api/health").status_code, 200)
 
     def test_quote_validation_rejects_invalid_symbols(self) -> None:
         r_kr = self.client.get("/api/quote?market=kr&symbol=INVALID")

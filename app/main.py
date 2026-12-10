@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import ipaddress
 import logging
 import os
 from pathlib import Path
@@ -91,6 +92,63 @@ class SlidingWindowRateLimiter:
             self._hits.clear()
 
 
+class UpstreamRateLimitError(Exception):
+    """Raised when global outbound upstream API budget is exhausted and no stale cache exists."""
+
+
+class UpstreamBudgetLimiter:
+    """Global outbound call budget across short (1m) and long (10m) sliding windows."""
+
+    def __init__(
+        self,
+        max_per_minute: int = 40,
+        max_per_10min: int = 180,
+    ) -> None:
+        self._windows: list[tuple[float, int, deque[float]]] = [
+            (60.0, max(1, max_per_minute), deque()),
+            (600.0, max(1, max_per_10min), deque()),
+        ]
+        self._lock = threading.Lock()
+
+    def acquire(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            for window_sec, limit, hits in self._windows:
+                cutoff = now - window_sec
+                while hits and hits[0] <= cutoff:
+                    hits.popleft()
+                if len(hits) >= limit:
+                    return False
+            for _window_sec, _limit, hits in self._windows:
+                hits.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            for _window_sec, _limit, hits in self._windows:
+                hits.clear()
+
+
+def _is_trusted_proxy_ip(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _resolve_client_ip(request: Request, trust_proxy_headers: bool) -> str:
+    peer = request.client.host if request.client else "unknown"
+    if trust_proxy_headers and _is_trusted_proxy_ip(peer):
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip[:64]
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()[:64] or peer
+    return peer
+
+
 class QuoteRequestItem(BaseModel):
     market: Literal["us", "kr", "gold_spot"]
     symbol: str = Field(..., min_length=1, max_length=20)
@@ -104,14 +162,13 @@ class BatchQuoteRequest(BaseModel):
 def create_app(
     *,
     cache_ttl: float = 60.0,
+    force_cooldown: float | None = None,
     rate_limit_max: int | None = None,
     rate_limit_window: float = 60.0,
+    upstream_limit_1m: int | None = None,
+    upstream_limit_10m: int | None = None,
+    trust_proxy_headers: bool | None = None,
 ) -> FastAPI:
-    # TODO(security): This app is designed as a single-user personal LAN/home-server tool
-    # with read-only public market-quote endpoints and client-side localStorage persistence,
-    # so interactive authentication is intentionally omitted. If exposed to the public internet,
-    # put it behind a reverse proxy with authentication (e.g. Tailscale, Cloudflare Access,
-    # or Nginx Basic/OIDC auth) and HTTPS (TLS 1.2+).
     app = FastAPI(
         title="Asset Allocation Calculator API",
         docs_url=None,
@@ -120,14 +177,37 @@ def create_app(
     )
 
     cache = TTLCache(default_ttl=cache_ttl)
+    cooldown_sec = (
+        float(force_cooldown)
+        if force_cooldown is not None
+        else float(os.environ.get("FORCE_REFRESH_COOLDOWN", "15"))
+    )
     max_req = (
         rate_limit_max
         if rate_limit_max is not None
-        else int(os.environ.get("API_RATE_LIMIT_MAX", "120"))
+        else int(os.environ.get("API_RATE_LIMIT_MAX", "60"))
     )
+    up_1m = (
+        upstream_limit_1m
+        if upstream_limit_1m is not None
+        else int(os.environ.get("UPSTREAM_RATE_LIMIT_1M", "40"))
+    )
+    up_10m = (
+        upstream_limit_10m
+        if upstream_limit_10m is not None
+        else int(os.environ.get("UPSTREAM_RATE_LIMIT_10M", "180"))
+    )
+    use_proxy_headers = (
+        trust_proxy_headers
+        if trust_proxy_headers is not None
+        else os.environ.get("TRUST_PROXY_HEADERS", "").strip().lower() in {"1", "true", "yes"}
+    )
+
     limiter = SlidingWindowRateLimiter(max_requests=max_req, window_seconds=rate_limit_window)
+    upstream_limiter = UpstreamBudgetLimiter(max_per_minute=up_1m, max_per_10min=up_10m)
     app.state.cache = cache
     app.state.rate_limiter = limiter
+    app.state.upstream_limiter = upstream_limiter
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next) -> Response:
@@ -139,7 +219,7 @@ def create_app(
             )
 
         if request.url.path.startswith("/api/"):
-            client_ip = request.client.host if request.client else "unknown"
+            client_ip = _resolve_client_ip(request, use_proxy_headers)
             if not limiter.allow(client_ip):
                 return JSONResponse(
                     status_code=429,
@@ -153,9 +233,37 @@ def create_app(
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    def _fetch_with_guard(
+        cache_key: str,
+        fetcher,
+        *,
+        force: bool = False,
+        ttl: float | None = None,
+    ) -> dict[str, Any] | None:
+        if not force:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
+        else:
+            recent = cache.get_if_fresh_within(cache_key, cooldown_sec)
+            if recent is not None:
+                return recent
+
+        if not upstream_limiter.acquire():
+            stale = cache.get_stale(cache_key)
+            if stale is not None:
+                return stale
+            raise UpstreamRateLimitError()
+
+        data = fetcher()
+        if data is not None:
+            cache.set(cache_key, data, ttl=ttl)
+        return data
 
     def _fetch_single_quote(
         market: Literal["us", "kr", "gold_spot"],
@@ -164,43 +272,31 @@ def create_app(
         force: bool = False,
     ) -> dict[str, Any] | None:
         if market == "gold_spot":
-            cache_key = "quote:gold_spot:KRX_GOLD"
-            if not force:
-                cached = cache.get(cache_key)
-                if cached is not None:
-                    return cached
-            data = get_krx_gold_spot_quote()
-            if data is not None:
-                cache.set(cache_key, data)
-            return data
+            return _fetch_with_guard(
+                "quote:gold_spot:KRX_GOLD",
+                get_krx_gold_spot_quote,
+                force=force,
+            )
 
         if market == "kr":
             code = normalize_krx_code(raw_symbol)
             if code is None:
                 return None
-            cache_key = f"quote:kr:{code}"
-            if not force:
-                cached = cache.get(cache_key)
-                if cached is not None:
-                    return cached
-            data = get_krx_quote(code)
-            if data is not None:
-                cache.set(cache_key, data)
-            return data
+            return _fetch_with_guard(
+                f"quote:kr:{code}",
+                lambda: get_krx_quote(code),
+                force=force,
+            )
 
         if market == "us":
             sym = normalize_us_symbol(raw_symbol)
             if sym is None:
                 return None
-            cache_key = f"quote:us:{sym}"
-            if not force:
-                cached = cache.get(cache_key)
-                if cached is not None:
-                    return cached
-            data = get_us_quote(sym)
-            if data is not None:
-                cache.set(cache_key, data)
-            return data
+            return _fetch_with_guard(
+                f"quote:us:{sym}",
+                lambda: get_us_quote(sym),
+                force=force,
+            )
 
         return None
 
@@ -210,18 +306,18 @@ def create_app(
 
     @app.get("/api/exchange")
     def api_exchange(force: bool = False) -> dict[str, Any]:
-        cache_key = "fx:USDKRW"
-        if not force:
-            cached = cache.get(cache_key)
-            if cached is not None:
-                return cached
-        data = get_usd_krw()
+        try:
+            data = _fetch_with_guard("fx:USDKRW", get_usd_krw, force=force)
+        except UpstreamRateLimitError:
+            raise HTTPException(
+                status_code=429,
+                detail="외부 시세 조회 한도에 도달했습니다. 잠시 후 다시 시도하거나 환율을 직접 입력해 주세요.",
+            )
         if data is None:
             raise HTTPException(
                 status_code=502,
                 detail="실시간 환율을 불러오지 못했습니다. 환율을 직접 입력해 주세요.",
             )
-        cache.set(cache_key, data)
         return data
 
     @app.get("/api/search")
@@ -235,6 +331,16 @@ def create_app(
         cached = cache.get(cache_key)
         if cached is not None:
             return {"results": cached}
+
+        # Gate external autocomplete calls on cache miss for KR stock search
+        if market == "kr" and clean_q and not upstream_limiter.acquire():
+            stale = cache.get_stale(cache_key)
+            if stale is not None:
+                return {"results": stale}
+            raise HTTPException(
+                status_code=429,
+                detail="외부 검색 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.",
+            )
 
         if market == "us":
             results = search_us(clean_q, limit=limit)
@@ -259,7 +365,13 @@ def create_app(
         if market == "us" and normalize_us_symbol(symbol) is None:
             raise HTTPException(status_code=400, detail="유효한 미국 종목 티커가 아닙니다.")
 
-        data = _fetch_single_quote(market, symbol, force=force)
+        try:
+            data = _fetch_single_quote(market, symbol, force=force)
+        except UpstreamRateLimitError:
+            raise HTTPException(
+                status_code=429,
+                detail="외부 시세 조회 한도에 도달했습니다. 잠시 후 다시 시도하거나 단가를 직접 입력해 주세요.",
+            )
         if data is None:
             raise HTTPException(
                 status_code=404,
@@ -285,20 +397,28 @@ def create_app(
 
         quotes: dict[str, Any] = {}
         failed: list[str] = []
+        rate_limited = False
 
-        def _worker(pair: tuple[Literal["us", "kr", "gold_spot"], str]) -> tuple[str, dict[str, Any] | None]:
+        def _worker(
+            pair: tuple[Literal["us", "kr", "gold_spot"], str],
+        ) -> tuple[str, dict[str, Any] | None, bool]:
             mkt, sym = pair
             result_key = f"{mkt}:{sym}"
-            return result_key, _fetch_single_quote(mkt, sym, force=payload.force)
+            try:
+                return result_key, _fetch_single_quote(mkt, sym, force=payload.force), False
+            except UpstreamRateLimitError:
+                return result_key, None, True
 
         with ThreadPoolExecutor(max_workers=min(6, len(unique_keys))) as pool:
-            for result_key, data in pool.map(_worker, unique_keys):
+            for result_key, data, was_limited in pool.map(_worker, unique_keys):
+                if was_limited:
+                    rate_limited = True
                 if data is not None:
                     quotes[result_key] = data
                 else:
                     failed.append(result_key)
 
-        return {"quotes": quotes, "failed": failed}
+        return {"quotes": quotes, "failed": failed, "rate_limited": rate_limited}
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

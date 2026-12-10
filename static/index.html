@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>자산배분 계산기</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="static/styles.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -115,13 +115,13 @@
               </div>
             </div>
 
-            <!-- Rebalancing Mode & Scope -->
+            <!-- Rebalancing Mode, Order Unit & Tolerance Band -->
             <div class="kpi-card">
               <div class="kpi-header">
                 <span class="kpi-label">분배 방식</span>
-                <div class="mini-seg" role="group" aria-label="분배 기준">
-                  <button type="button" id="scopeAssetBtn" class="mini-seg-btn active">종목별</button>
-                  <button type="button" id="scopeCategoryBtn" class="mini-seg-btn">자산군별</button>
+                <div class="mini-seg" role="group" aria-label="주문 단위">
+                  <button type="button" id="unitFractionalBtn" class="mini-seg-btn active">소수점</button>
+                  <button type="button" id="unitIntegerBtn" class="mini-seg-btn">1주 정수</button>
                 </div>
               </div>
               <div class="mode-toggle" role="group" aria-label="분배 모드 선택">
@@ -132,64 +132,20 @@
                   매수 전용
                 </button>
               </div>
-              <div id="modeDesc" class="kpi-foot">종목별 목표 비중에 맞춰 매수·매도</div>
+              <div id="bandRow" class="band-row" title="목표 비중과의 차이가 허용 오차 이내이면 매매를 생략합니다 (전체 리밸런싱 시 적용)">
+                <span class="band-label">허용 오차</span>
+                <div class="quick-chips" role="group" aria-label="허용 오차 밴드">
+                  <button type="button" class="chip-btn active" data-band-pct="0">없음</button>
+                  <button type="button" class="chip-btn" data-band-pct="2">±2%</button>
+                  <button type="button" class="chip-btn" data-band-pct="3">±3%</button>
+                  <button type="button" class="chip-btn" data-band-pct="5">±5%</button>
+                </div>
+              </div>
             </div>
           </section>
 
-          <!-- Portfolio Table + Quick Add -->
-          <section class="panel portfolio-panel" aria-label="보유 자산 및 리밸런싱 테이블">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">보유 자산 &amp; 분배 결과</h2>
-                <p class="panel-desc">수량과 목표 비중을 수정하면 매수·매도 금액이 즉시 계산됩니다.</p>
-              </div>
-              <div class="panel-header-right">
-                <button type="button" id="toggleAllGroupsBtn" class="btn btn-subtle btn-xs" hidden>
-                  모두 접기
-                </button>
-                <span id="excludedCountPill" class="kpi-pill muted" hidden>제외 0건</span>
-                <div id="weightInlineBox" class="weight-inline-box">
-                  <span class="weight-inline-label">목표 비중 합계</span>
-                  <span id="weightSumValue" class="weight-inline-value">0.0%</span>
-                  <span id="weightStatusPill" class="kpi-pill ok">100% 완료</span>
-                  <button type="button" id="normalizeWeightsBtn" class="btn btn-subtle btn-xs" hidden>
-                    100%로 맞추기
-                  </button>
-                </div>
-                <div class="table-meta" id="assetCountLabel">총 0개 종목</div>
-              </div>
-            </div>
-
-            <div class="table-wrap">
-              <table class="asset-table">
-                <thead>
-                  <tr>
-                    <th class="col-asset">자산</th>
-                    <th class="col-price num">현재가</th>
-                    <th class="col-qty num">보유 수량 / 금액</th>
-                    <th class="col-value num">현재 평가액</th>
-                    <th class="col-cur-weight num">현재 비중</th>
-                    <th class="col-target num">목표 비중</th>
-                    <th class="col-toggle center">비중조절</th>
-                    <th class="col-action num">분배 결과</th>
-                    <th class="col-del" aria-label="삭제"></th>
-                  </tr>
-                </thead>
-              <tbody id="assetTableBody"></tbody>
-            </table>
-          </div>
-
-          <!-- Empty State -->
-          <div id="emptyState" class="empty-state" hidden>
-            <p class="empty-title">등록된 자산이 없습니다</p>
-            <p class="empty-desc">아래에서 미장·국장·채권·금·현금을 추가하거나 샘플 포트폴리오로 바로 체험해 보세요.</p>
-            <button type="button" id="emptySampleBtn" class="btn btn-primary btn-sm">
-              샘플 포트폴리오 불러오기
-            </button>
-          </div>
-
-          <!-- Quick Add Bar -->
-          <div class="quick-add-box" aria-label="자산 추가">
+          <!-- Quick Add Panel -->
+          <section class="panel quick-add-box" aria-label="자산 추가">
             <div class="quick-add-header">
               <span class="quick-add-title">+ 자산 추가</span>
               <div class="cat-tabs" role="tablist" aria-label="자산군 선택">
@@ -216,7 +172,6 @@
                 <span id="searchSpinner" class="search-spinner" hidden>검색 중...</span>
                 <div id="searchDropdown" class="search-dropdown" role="listbox" hidden></div>
               </div>
-              <p id="searchHint" class="add-hint">미국 시총 상위 100대 기업과 인기 ETF는 한글·초성으로 바로 검색됩니다.</p>
             </div>
 
             <!-- Gold Panel (Spot vs ETF choice) -->
@@ -225,7 +180,6 @@
                 <button type="button" id="addGoldSpotBtn" class="gold-spot-card">
                   <span class="gold-spot-badge">현물 (g)</span>
                   <span class="gold-spot-title">KRX 금현물 바로 추가</span>
-                  <span class="gold-spot-sub">네이버 금융 1g 원화 시세 자동 연동</span>
                 </button>
                 <div class="gold-etf-wrap">
                   <div class="gold-etf-label">또는 금 ETF 검색 (국내 · 미국)</div>
@@ -272,7 +226,59 @@
                 <button type="submit" class="btn btn-primary btn-sm">추가</button>
               </form>
             </div>
-          </div>
+          </section>
+
+          <!-- Portfolio Table -->
+          <section class="panel portfolio-panel" aria-label="보유 자산 및 리밸런싱 테이블">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">보유 자산 &amp; 분배 결과</h2>
+                <p class="panel-desc">수량과 목표 비중을 수정하면 매수·매도 금액이 즉시 계산됩니다.</p>
+              </div>
+              <div class="panel-header-right">
+                <button type="button" id="toggleAllGroupsBtn" class="btn btn-subtle btn-xs" hidden>
+                  모두 접기
+                </button>
+                <span id="excludedCountPill" class="kpi-pill muted" hidden>제외 0건</span>
+                <div id="weightInlineBox" class="weight-inline-box">
+                  <span class="weight-inline-label">목표 비중 합계</span>
+                  <span id="weightSumValue" class="weight-inline-value">0.0%</span>
+                  <span id="weightStatusPill" class="kpi-pill ok">100% 완료</span>
+                  <button type="button" id="normalizeWeightsBtn" class="btn btn-subtle btn-xs" hidden>
+                    100%로 맞추기
+                  </button>
+                </div>
+                <div class="table-meta" id="assetCountLabel">총 0개 종목</div>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="asset-table">
+                <thead>
+                  <tr>
+                    <th class="col-asset">자산</th>
+                    <th class="col-price num">현재가</th>
+                    <th class="col-qty num">보유 수량 / 금액</th>
+                    <th class="col-value num">현재 평가액</th>
+                    <th class="col-cur-weight num">현재 비중</th>
+                    <th class="col-target num">목표 비중</th>
+                    <th class="col-toggle center">비중조절</th>
+                    <th class="col-action num">분배 결과</th>
+                    <th class="col-del" aria-label="삭제"></th>
+                  </tr>
+                </thead>
+                <tbody id="assetTableBody"></tbody>
+              </table>
+            </div>
+
+            <!-- Empty State -->
+            <div id="emptyState" class="empty-state" hidden>
+              <p class="empty-title">등록된 자산이 없습니다</p>
+              <p class="empty-desc">위에서 미장·국장·채권·금·현금을 추가하거나 샘플 포트폴리오로 바로 체험해 보세요.</p>
+              <button type="button" id="emptySampleBtn" class="btn btn-primary btn-sm">
+                샘플 포트폴리오 불러오기
+              </button>
+            </div>
           </section>
         </div>
 
@@ -325,7 +331,7 @@
   <!-- Toast Container -->
   <div id="toastRegion" class="toast-region" role="status" aria-live="polite"></div>
 
-  <script src="/static/calculator.js"></script>
-  <script src="/static/app.js"></script>
+  <script src="static/calculator.js"></script>
+  <script src="static/app.js"></script>
 </body>
 </html>

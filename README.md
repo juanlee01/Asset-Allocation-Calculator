@@ -12,9 +12,11 @@
   - **금 (현물 / ETF 선택)**: **KRX 금현물(1g 원화 시세)** 원클릭 추가 또는 **국내/미국 금 ETF** 검색 추가
   - **현금·예금**: 원화(KRW)·달러(USD) 직접 입력 (또는 파킹 ETF 분류 가능)
   - 국내 상장 해외/채권/금 ETF는 추가 시 자동 분류되며, 테이블 각 행의 자산군 배지를 클릭해 언제든 원하는 자산군으로 이동할 수 있습니다. (시세 조회 거래소·통화는 그대로 유지)
-- **2가지 리밸런싱 모드**:
-  - **전체 리밸런싱 (매수 + 매도)**: 목표 비중에 정확히 맞도록 매수/매도 금액 및 예상 수량(주/g) 계산
-  - **매수 전용 (매도 없음)**: 기존 자산은 매도하지 않고 추가 투자금만으로 목표 비중에 가장 가깝게 배분
+- **2단계 계층 리밸런싱 & 비중조절 ON/OFF**:
+  - **자산군 → 하위 종목 통합 뷰**: 5대 자산군(`미장 · 국장 · 채권 · 금 · 현금·예금`) 목표 비중과 각 자산군 내 개별 종목 목표 비중을 한 화면에서 관리하며, 자산군별 세부 종목 접기/펼치기를 지원합니다.
+  - **전체 리밸런싱 (매수 + 매도)** / **매수 전용 (매도 없음)** 모드 원클릭 전환
+  - **소수점 / 1주 정수 모드 & 허용 오차 밴드(`없음` · `±2%` · `±3%` · `±5%`)**: 예산 한도 내 최소 오차 정수 주수 계산, 예상 잔여 현금 표시, 허용 오차 이내 매매 생략(`밴드 내 유지`) 지원
+  - **비중조절 ON/OFF**: 특정 자산군이나 개별 종목을 OFF하면 매매 없이 현재 보유 금액 그대로 고정되며, 전체 100% 비중 기준에서 나머지 ON 항목들만 자동 분배합니다.
 - **DB 없는 로컬 저장 & 백업**: 브라우저 `localStorage` 자동 저장 + JSON 파일 내보내기/불러오기
 
 ---
@@ -32,23 +34,27 @@ python run.py
 
 기본적으로 `http://127.0.0.1:8000`에서 실행됩니다.
 
-### 2. 개인 서버(미니PC) 배포
+### 2. Docker 실행 (미니PC / 리버스 프록시 권장)
 
-같은 네트워크(LAN / Tailscale 등)에서 접속하려면 `HOST`와 `PORT` 환경변수를 지정합니다.
-
-**Windows PowerShell (미니PC 예시):**
-```powershell
-$env:HOST="0.0.0.0"
-$env:PORT="8000"
-.\.venv\Scripts\python.exe run.py
-```
-
-**macOS / Linux:**
 ```bash
-HOST=0.0.0.0 PORT=8000 .venv/bin/python run.py
+docker build -t asset-allocation-calculator:latest .
+docker run -d --name asset-calculator -p 127.0.0.1:8000:8000 \
+  -e TRUST_PROXY_HEADERS=true \
+  -e API_RATE_LIMIT_MAX=60 \
+  -e FORCE_REFRESH_COOLDOWN=15 \
+  -e UPSTREAM_RATE_LIMIT_1M=40 \
+  -e UPSTREAM_RATE_LIMIT_10M=180 \
+  asset-allocation-calculator:latest
 ```
 
-> 외부 인터넷에 직접 공개할 경우, `HOST=127.0.0.1`로 유지하고 Nginx + HTTPS(TLS) 및 Tailscale / Cloudflare Access 같은 접근 제어를 앞단에 두는 것을 권장합니다.
+주요 환경변수:
+- `HOST` (기본 `127.0.0.1`, Docker 기본 `0.0.0.0`), `PORT` (기본 `8000`)
+- `TRUST_PROXY_HEADERS` (기본 `false`, Caddy/Nginx 등 리버스 프록시 뒤에서 `true`)
+- `API_RATE_LIMIT_MAX` (IP당 분당 요청 상한, 기본 `60`)
+- `FORCE_REFRESH_COOLDOWN` (`force=true` 강제 갱신 최소 간격 초, 기본 `15`)
+- `UPSTREAM_RATE_LIMIT_1M` / `UPSTREAM_RATE_LIMIT_10M` (서버 전체 외부 시세 API 호출 상한, 기본 `40` / `180`)
+
+정적 리소스(`static/...`)와 API 호출(`api/...`)은 상대 경로를 사용하므로 루트(`/`)와 서브경로(`/asset/` 등) 모두에서 그대로 동작합니다.
 
 ---
 
